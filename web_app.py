@@ -148,6 +148,7 @@ class SettingsRequest(BaseModel):
     batch_write_size: int
     source_concurrency: int
     cron_expression: str
+    cron_force_update: Optional[bool] = True
     metadata_types: str
 
 # ----------------- 帮助函数 -----------------
@@ -786,6 +787,7 @@ def get_settings(username: str = Depends(get_current_user)):
         "batch_write_size": int(cfg.get("BATCH_WRITE_SIZE", 1000)),
         "source_concurrency": int(cfg.get("SOURCE_CONCURRENCY", 5)),
         "cron_expression": cfg.get("CRON_EXPRESSION", ""),
+        "cron_force_update": cfg.get("CRON_FORCE_UPDATE", "1") in ["1", "true", "True"],
         "metadata_types": cfg.get("METADATA_TYPES", "nfo,jpg,jpeg,png,svg,ass,srt,sup,mp3,flac,wav,aac")
     }
 
@@ -808,6 +810,7 @@ def update_settings(req: SettingsRequest, username: str = Depends(get_current_us
         "BATCH_WRITE_SIZE": str(req.batch_write_size),
         "SOURCE_CONCURRENCY": str(req.source_concurrency),
         "CRON_EXPRESSION": req.cron_expression,
+        "CRON_FORCE_UPDATE": "1" if req.cron_force_update else "0",
         "METADATA_TYPES": req.metadata_types
     }
     db.update_global_configs(configs)
@@ -1028,11 +1031,15 @@ def run_scheduled_sync():
         print(f"[Cron] Error generating config: {e}")
         return
         
-    task_id = db.create_sync_task("cron", False)
+    # hyq: 2026-09-03 Support force update for scheduled sync tasks
+    configs = db.get_all_global_configs()
+    force_update = configs.get("CRON_FORCE_UPDATE", "1") in ["1", "true", "True"]
+
+    task_id = db.create_sync_task("cron", force_update)
     current_task_id = task_id
     
     # 启动后台线程执行进程
-    task_thread = threading.Thread(target=run_sync_process, args=(task_id, config_file, False))
+    task_thread = threading.Thread(target=run_sync_process, args=(task_id, config_file, force_update))
     task_thread.daemon = True
     task_thread.start()
 

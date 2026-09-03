@@ -347,7 +347,7 @@ async function loadDashboardData() {
             }
             if (elStatus) {
                 if (cfgData.cron_expression && cfgData.cron_expression.trim()) {
-                    elStatus.innerText = "等待调度";
+                    elStatus.innerText = cfgData.cron_force_update ? "等待调度 (强刷)" : "等待调度";
                     elStatus.className = "status-badge status-success";
                 } else {
                     elStatus.innerText = "已暂停";
@@ -1367,12 +1367,14 @@ async function loadSettings() {
         const elBatch = document.getElementById("batchWriteSize");
         const elSrc = document.getElementById("sourceConcurrency");
         const elCron = document.getElementById("cronExpression");
+        const elCronForce = document.getElementById("cronForceUpdate");
         const elMeta = document.getElementById("metadataTypes");
         
         if (elWorker) elWorker.value = data.worker_concurrency;
         if (elBatch) elBatch.value = data.batch_write_size;
         if (elSrc) elSrc.value = data.source_concurrency;
         if (elCron) elCron.value = data.cron_expression;
+        if (elCronForce) elCronForce.checked = !!data.cron_force_update;
         if (elMeta) elMeta.value = data.metadata_types || "";
     } catch (e) {
         console.error("加载性能配置失败:", e);
@@ -1387,6 +1389,7 @@ if (settingsForm) {
         const elBatch = document.getElementById("batchWriteSize");
         const elSrc = document.getElementById("sourceConcurrency");
         const elCron = document.getElementById("cronExpression");
+        const elCronForce = document.getElementById("cronForceUpdate");
         const elMeta = document.getElementById("metadataTypes");
         
         const payload = {
@@ -1394,6 +1397,7 @@ if (settingsForm) {
             batch_write_size: elBatch ? parseInt(elBatch.value) : 1000,
             source_concurrency: elSrc ? parseInt(elSrc.value) : 5,
             cron_expression: elCron ? elCron.value : "",
+            cron_force_update: elCronForce ? elCronForce.checked : false,
             metadata_types: elMeta ? elMeta.value : "srt,ass,jpg,png,nfo,mp3,txt"
         };
 
@@ -1407,6 +1411,7 @@ if (settingsForm) {
             if (res && res.ok) {
                 alert("系统配置保存成功！定时引擎已重新挂载。");
                 loadSettings();
+                loadDashboardData();
             } else if (res) {
                 const data = await res.json();
                 alert(data.detail || "性能配置更新失败");

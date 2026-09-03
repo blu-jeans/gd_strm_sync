@@ -179,7 +179,8 @@ def init_db():
         # hyq: 2026-06-23 Modify default CRON_EXPRESSION to empty string to disable schedule by default
         # ("CRON_EXPRESSION", "0 3 * * *") # 默认每天凌晨 3 点同步
         ("CRON_EXPRESSION", ""),
-        ("METADATA_TYPES", "nfo,jpg,jpeg,png,svg,ass,srt,sup,mp3,flac,wav,aac")
+        ("METADATA_TYPES", "nfo,jpg,jpeg,png,svg,ass,srt,sup,mp3,flac,wav,aac"),
+        ("CRON_FORCE_UPDATE", "1") # 定时同步默认启用强制刷新缓存
     ]
     for key, val in default_configs:
         try:
