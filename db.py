@@ -1,75 +1,77 @@
 # -*- coding: utf-8 -*-
 """
-strm 同步控制面板数据库管理模块
-使用 SQLite 实现轻量存储，并提供系统初试化与 CRUD 函数。
-@author: hyq
-@version: 2026-06-23
+STRM 同步控制面板数据库管理模块 (v2.0)
+使用 SQLite 实现轻量持久化存储，100% 向下兼容旧版 strm_sync.db，自动无损迁移新字段。
+支持单库独立同步、按分类同步（日常高频 / 电影库 / 剧集库 / 其他）、多选批量同步与全库一次同步，
+以及同步源配置的 JSON 导出/导入。
 """
 import os
+import json
 import sqlite3
 import datetime
 import hashlib
-
-# hyq: 2026-06-23 Modify DB_PATH to keep strm_sync.db inside persistent cache directory, preventing container reset data loss
-# # 默认数据库路径
-# DB_PATH = os.path.join(os.path.dirname(os.path.abspath(__file__)), "strm_sync.db")
+import shutil
 
 _base_dir = os.path.dirname(os.path.abspath(__file__))
 DB_PATH = os.path.join(_base_dir, "cache", "strm_sync.db")
 
-# 确保 cache 目录已存在，修复 unable to open database 报错
 os.makedirs(os.path.dirname(DB_PATH), exist_ok=True)
 
-# 迁移旧数据库文件的平滑防灾设计
 _old_db_path = os.path.join(_base_dir, "strm_sync.db")
 if os.path.exists(_old_db_path) and not os.path.exists(DB_PATH):
     try:
-        import shutil
         shutil.move(_old_db_path, DB_PATH)
     except Exception:
         pass
 
-# 尝试导入 bcrypt，如果不存在则使用 hashlib SHA256 降级，提高兼容性
 try:
     import bcrypt
     HAS_BCRYPT = True
 except ImportError:
     HAS_BCRYPT = False
 
+VALID_GROUPS = ("daily", "movies", "series", "others")
+
+
 def get_db_connection():
-    conn = sqlite3.connect(DB_PATH)
+    conn = sqlite3.connect(DB_PATH, timeout=15)
     conn.row_factory = sqlite3.Row
     return conn
 
+
 def hash_password(password: str) -> str:
-    """加密密码"""
     if HAS_BCRYPT:
         salt = bcrypt.gensalt()
-        hashed = bcrypt.hashpw(password.encode('utf-8'), salt)
-        return hashed.decode('utf-8')
-    else:
-        # 降级方案：使用 SHA256 加固定盐
-        salt = "strm_sync_salt_2026"
-        return hashlib.sha256((password + salt).encode('utf-8')).hexdigest()
+        hashed = bcrypt.hashpw(password.encode("utf-8"), salt)
+        return hashed.decode("utf-8")
+    salt = "strm_sync_salt_2026"
+    return hashlib.sha256((password + salt).encode("utf-8")).hexdigest()
+
 
 def check_password(password: str, hashed: str) -> bool:
-    """验证密码"""
     if HAS_BCRYPT:
         try:
-            return bcrypt.checkpw(password.encode('utf-8'), hashed.encode('utf-8'))
+            return bcrypt.checkpw(password.encode("utf-8"), hashed.encode("utf-8"))
         except Exception:
             return False
-    else:
-        salt = "strm_sync_salt_2026"
-        expected = hashlib.sha256((password + salt).encode('utf-8')).hexdigest()
-        return expected == hashed
+    salt = "strm_sync_salt_2026"
+    expected = hashlib.sha256((password + salt).encode("utf-8")).hexdigest()
+    return expected == hashed
+
+
+def _safe_add_column(cursor, table: str, col_def: str):
+    try:
+        cursor.execute(f"ALTER TABLE {table} ADD COLUMN {col_def}")
+    except sqlite3.OperationalError:
+        pass
+
 
 def init_db():
-    """初始化数据库表并写入默认数据"""
+    """初始化与平滑升级数据库表（绝不覆盖用户已有设置）"""
     conn = get_db_connection()
     cursor = conn.cursor()
 
-    # 1. 创建用户表
+    # 1. 用户表
     cursor.execute("""
     CREATE TABLE IF NOT EXISTS users (
         id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -79,7 +81,7 @@ def init_db():
     );
     """)
 
-    # 2. 创建全局配置表
+    # 2. 全局配置表
     cursor.execute("""
     CREATE TABLE IF NOT EXISTS global_configs (
         id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -88,11 +90,7 @@ def init_db():
     );
     """)
 
-    # hyq: 2026-06-30 Modify sync_sources table to add sort_order, drive_type and is_pinned support
-    # # 3. 创建同步源配置表
-    # cursor.execute("""
-    # CREATE TABLE IF NOT EXISTS sync_sources (
-    # 3. 创建同步源配置表 (带 sort_order, drive_type 与 is_pinned 字段支持)
+    # 3. 同步源表
     cursor.execute("""
     CREATE TABLE IF NOT EXISTS sync_sources (
         id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -104,116 +102,194 @@ def init_db():
         sort_order INTEGER DEFAULT 0,
         drive_type TEXT DEFAULT 'GoogleDrive',
         is_pinned INTEGER DEFAULT 0,
+        sync_group TEXT DEFAULT 'others',
+        library_label TEXT DEFAULT '',
+        enabled INTEGER DEFAULT 1,
+        protected_subdirs TEXT DEFAULT '[]',
         created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
     );
     """)
 
-    # 兼容性升级：添加 sync_metadata 字段
-    try:
-        cursor.execute("ALTER TABLE sync_sources ADD COLUMN sync_metadata INTEGER DEFAULT 1")
-        conn.commit()
-    except sqlite3.OperationalError:
-        pass
+    for col in [
+        "sync_metadata INTEGER DEFAULT 1",
+        "sort_order INTEGER DEFAULT 0",
+        "drive_type TEXT DEFAULT 'GoogleDrive'",
+        "is_pinned INTEGER DEFAULT 0",
+        "sync_group TEXT DEFAULT 'others'",
+        "library_label TEXT DEFAULT ''",
+        "enabled INTEGER DEFAULT 1",
+        "protected_subdirs TEXT DEFAULT '[]'",
+    ]:
+        _safe_add_column(cursor, "sync_sources", col)
 
-    # 兼容性升级：添加 sort_order 字段以实现拖动排序与置顶功能
-    try:
-        cursor.execute("ALTER TABLE sync_sources ADD COLUMN sort_order INTEGER DEFAULT 0")
-        conn.commit()
-    except sqlite3.OperationalError:
-        pass
-
-    # hyq: 2026-06-24 Add drive_type field migration for rclone multi-drive classification support
-    try:
-        cursor.execute("ALTER TABLE sync_sources ADD COLUMN drive_type TEXT DEFAULT 'GoogleDrive'")
-        conn.commit()
-    except sqlite3.OperationalError:
-        pass
-
-    # hyq: 2026-06-30 Add is_pinned field migration for pinned visual tag support
-    try:
-        cursor.execute("ALTER TABLE sync_sources ADD COLUMN is_pinned INTEGER DEFAULT 0")
-        conn.commit()
-    except sqlite3.OperationalError:
-        pass
-
-    # 4. 创建任务表
+    # 4. 任务历史表
     cursor.execute("""
     CREATE TABLE IF NOT EXISTS sync_tasks (
         id INTEGER PRIMARY KEY AUTOINCREMENT,
-        status TEXT NOT NULL, -- 'running', 'success', 'failed', 'stopped'
-        trigger_type TEXT NOT NULL, -- 'manual', 'cron'
+        status TEXT NOT NULL,
+        trigger_type TEXT NOT NULL,
+        target_scope TEXT DEFAULT 'all',
+        target_label TEXT DEFAULT '全库同步',
+        dry_run INTEGER DEFAULT 0,
         start_time TIMESTAMP,
         end_time TIMESTAMP,
         force_update INTEGER DEFAULT 0,
         items_parsed INTEGER DEFAULT 0,
         strm_written INTEGER DEFAULT 0,
+        strm_updated INTEGER DEFAULT 0,
         files_removed INTEGER DEFAULT 0,
+        mediainfo_removed INTEGER DEFAULT 0,
         dirs_removed INTEGER DEFAULT 0,
         metadata_synced INTEGER DEFAULT 0,
         elapsed_time REAL DEFAULT 0.0,
-        log_file TEXT
+        log_file TEXT,
+        summary_json TEXT DEFAULT ''
     );
     """)
 
-    # 兼容性升级：检查并添加 metadata_synced 字段
-    try:
-        cursor.execute("ALTER TABLE sync_tasks ADD COLUMN metadata_synced INTEGER DEFAULT 0")
-        conn.commit()
-    except sqlite3.OperationalError:
-        pass
+    for col in [
+        "metadata_synced INTEGER DEFAULT 0",
+        "target_scope TEXT DEFAULT 'all'",
+        "target_label TEXT DEFAULT '全库同步'",
+        "dry_run INTEGER DEFAULT 0",
+        "strm_updated INTEGER DEFAULT 0",
+        "mediainfo_removed INTEGER DEFAULT 0",
+        "summary_json TEXT DEFAULT ''",
+    ]:
+        _safe_add_column(cursor, "sync_tasks", col)
 
     conn.commit()
 
-    # 5. 写入默认管理员用户 (admin / admin123)
+    # 5. 默认管理员用户 (admin / admin123)
     cursor.execute("SELECT COUNT(*) FROM users")
     if cursor.fetchone()[0] == 0:
         hashed = hash_password("admin123")
         cursor.execute("INSERT INTO users (username, password_hash) VALUES (?, ?)", ("admin", hashed))
         conn.commit()
 
-    # 6. 写入默认全局配置
+    # 6. 默认全局配置（INSERT OR IGNORE 保证重启不覆盖已保存配置）
     default_configs = [
         ("WORKER_CONCURRENCY", "16"),
         ("BATCH_WRITE_SIZE", "1000"),
-        ("SOURCE_CONCURRENCY", "5"),
-        # hyq: 2026-06-23 Modify default CRON_EXPRESSION to empty string to disable schedule by default
-        # ("CRON_EXPRESSION", "0 3 * * *") # 默认每天凌晨 3 点同步
+        ("SOURCE_CONCURRENCY", "4"),
         ("CRON_EXPRESSION", ""),
-        ("METADATA_TYPES", "nfo,jpg,jpeg,png,svg,ass,srt,sup,mp3,flac,wav,aac"),
-        ("CRON_FORCE_UPDATE", "1") # 定时同步默认启用强制刷新缓存
+        ("CRON_TARGET_SCOPE", "all"),
+        ("CRON_FORCE_UPDATE", "1"),
+        ("DAILY_CRON_EXPRESSION", ""),
+        ("SYNC_OTHER_MODE", "all_others"),
+        ("METADATA_TYPES", "nfo,jpg,jpeg,png,svg,webp,tbn,ass,srt,sup,ssa,sub,idx,vtt,mp3,flac,wav,aac,lrc,cue,txt,pdf"),
+        ("MAX_DOWNLOAD_SIZE_MB", "500"),
+        ("MAX_DELETE_RATIO", "0.20"),
+        ("MAX_DELETE_ABS", "200"),
+        ("NOTIFY_EMBY_DEFAULT", "0"),
+        ("EMBY_BASE", ""),
+        ("EMBY_API_KEY", ""),
+        ("EMBY_ENV_FILE", os.environ.get("EMBY_ENV_FILE", "")),
     ]
     for key, val in default_configs:
-        try:
-            cursor.execute("INSERT OR REPLACE INTO global_configs (config_key, config_value) VALUES (?, ?)", (key, val))
-        except sqlite3.IntegrityError:
-            pass # 已存在则不覆盖
+        cursor.execute(
+            "INSERT OR IGNORE INTO global_configs (config_key, config_value) VALUES (?, ?)",
+            (key, val),
+        )
     conn.commit()
 
-    # hyq: 2026-06-24 Populate mock sources only for Windows local testing, preventing server initialization pollution
-    # cursor.execute("SELECT COUNT(*) FROM sync_sources")
-    # if cursor.fetchone()[0] == 0:
-    if os.name == 'nt':
-        cursor.execute("SELECT COUNT(*) FROM sync_sources")
-        if cursor.fetchone()[0] == 0:
-            # hyq: 2026-06-24 Modify mock sources drive_type to GoogleDrive only for Google Drive adaptation
-            # mock_sources = [
-            #     ("emby_ani_now (测试源A)", "/mnt/emby4/emby_ani_now", "/mnt/strm/series_ani/now", "emby4:/emby_ani_now", 0, "GoogleDrive"),
-            #     ("emby_series_now (测试源B)", "/mnt/emby4/emby_series_now", "/mnt/strm/series_mixed/now", "emby4:/emby_series_now", 1, "115"),
-            #     ("emby_movies_edu (测试源C)", "/mnt/emby3/emby_movies_edu", "/mnt/strm/movies/edu", "emby3:/emby_movies_edu", 1, "OneDrive"),
-            # ]
-            mock_sources = [
-                ("emby_ani_now (测试源A)", "/mnt/emby4/emby_ani_now", "/mnt/strm/series_ani/now", "emby4:/emby_ani_now", 0, "GoogleDrive"),
-                ("emby_series_now (测试源B)", "/mnt/emby4/emby_series_now", "/mnt/strm/series_mixed/now", "emby4:/emby_series_now", 1, "GoogleDrive"),
-                ("emby_movies_edu (测试源C)", "/mnt/emby3/emby_movies_edu", "/mnt/strm/movies/edu", "emby3:/emby_movies_edu", 1, "GoogleDrive"),
-            ]
-            for idx, (name, gd, strm, remote, meta, dtype) in enumerate(mock_sources):
-                cursor.execute(
-                    "INSERT INTO sync_sources (name, gd_path, strm_path, remote_path, sync_metadata, sort_order, drive_type) VALUES (?, ?, ?, ?, ?, ?, ?)",
-                    (name, gd, strm, remote, meta, idx, dtype)
-                )
-            conn.commit()
+    # 7. 若用户通过外部挂载提供了 presets.json（由环境变量 PRESETS_FILE 指定），则自动无损导入
+    presets_file = os.environ.get("PRESETS_FILE", "").strip()
+    if presets_file and os.path.isfile(presets_file):
+        try:
+            with open(presets_file, "r", encoding="utf-8") as f:
+                preset_items = json.load(f)
+            if isinstance(preset_items, list):
+                _import_sources_in_conn(conn, preset_items, overwrite_existing=False)
+        except Exception as e:
+            print(f"[DB] 加载外部预设文件 {presets_file} 失败: {e}")
 
     conn.close()
+
+
+def _serialize_protected(protected_subdirs) -> str:
+    if not protected_subdirs:
+        return "[]"
+    if isinstance(protected_subdirs, str):
+        items = [x.strip().strip("/") for x in protected_subdirs.splitlines() if x.strip()]
+    else:
+        items = [str(x).strip().strip("/") for x in protected_subdirs if str(x).strip()]
+    return json.dumps(items, ensure_ascii=False)
+
+
+def _import_sources_in_conn(conn, items, overwrite_existing: bool = False):
+    cursor = conn.cursor()
+    added = 0
+    updated = 0
+    skipped = 0
+    cursor.execute("SELECT COALESCE(MAX(sort_order), -1) + 1 FROM sync_sources")
+    next_order = cursor.fetchone()[0]
+
+    for raw in items:
+        if not isinstance(raw, dict):
+            continue
+        name = str(raw.get("name", "")).strip()
+        gd_path = str(raw.get("gd_path", "")).strip()
+        strm_path = str(raw.get("strm_path", "")).strip()
+        remote_path = str(raw.get("remote_path", "")).strip()
+        if not (name and gd_path and strm_path and remote_path):
+            skipped += 1
+            continue
+
+        sync_metadata = 1 if raw.get("sync_metadata", 1) else 0
+        drive_type = str(raw.get("drive_type") or "GoogleDrive")
+        is_pinned = 1 if raw.get("is_pinned", 0) else 0
+        sync_group = str(raw.get("sync_group") or "others")
+        if sync_group not in VALID_GROUPS:
+            sync_group = "others"
+        library_label = str(raw.get("library_label") or "")
+        enabled = 1 if raw.get("enabled", 1) else 0
+        prot_str = _serialize_protected(raw.get("protected_subdirs"))
+        sort_order = int(raw["sort_order"]) if "sort_order" in raw and str(raw["sort_order"]).isdigit() else next_order
+
+        cursor.execute("SELECT id FROM sync_sources WHERE name = ?", (name,))
+        row = cursor.fetchone()
+        if not row:
+            cursor.execute(
+                """INSERT INTO sync_sources
+                   (name, gd_path, strm_path, remote_path, sync_metadata, sort_order,
+                    drive_type, is_pinned, sync_group, library_label, enabled, protected_subdirs)
+                   VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+                (
+                    name, gd_path, strm_path, remote_path, sync_metadata, sort_order,
+                    drive_type, is_pinned, sync_group, library_label, enabled, prot_str,
+                ),
+            )
+            next_order += 1
+            added += 1
+        elif overwrite_existing:
+            cursor.execute(
+                """UPDATE sync_sources SET
+                   gd_path = ?, strm_path = ?, remote_path = ?, sync_metadata = ?,
+                   drive_type = ?, is_pinned = ?, sync_group = ?, library_label = ?,
+                   enabled = ?, protected_subdirs = ?
+                   WHERE name = ?""",
+                (
+                    gd_path, strm_path, remote_path, sync_metadata,
+                    drive_type, is_pinned, sync_group, library_label,
+                    enabled, prot_str, name,
+                ),
+            )
+            updated += 1
+        else:
+            skipped += 1
+
+    conn.commit()
+    return added, updated, skipped
+
+
+def import_sync_sources(items, overwrite_existing: bool = False):
+    conn = get_db_connection()
+    try:
+        return _import_sources_in_conn(conn, items, overwrite_existing=overwrite_existing)
+    finally:
+        conn.close()
+
 
 # ----------------- 用户操作 -----------------
 
@@ -223,24 +299,26 @@ def verify_user(username, password):
     cursor.execute("SELECT * FROM users WHERE username = ?", (username,))
     user = cursor.fetchone()
     conn.close()
-    if user and check_password(password, user['password_hash']):
-        return {"id": user['id'], "username": user['username']}
+    if user and check_password(password, user["password_hash"]):
+        return {"id": user["id"], "username": user["username"]}
     return None
+
 
 def change_user_password(username, old_password, new_password):
     conn = get_db_connection()
     cursor = conn.cursor()
     cursor.execute("SELECT * FROM users WHERE username = ?", (username,))
     user = cursor.fetchone()
-    if not user or not check_password(old_password, user['password_hash']):
+    if not user or not check_password(old_password, user["password_hash"]):
         conn.close()
         return False, "原密码错误"
-    
+
     new_hashed = hash_password(new_password)
     cursor.execute("UPDATE users SET password_hash = ? WHERE username = ?", (new_hashed, username))
     conn.commit()
     conn.close()
     return True, "密码修改成功"
+
 
 # ----------------- 全局配置操作 -----------------
 
@@ -250,40 +328,90 @@ def get_all_global_configs():
     cursor.execute("SELECT config_key, config_value FROM global_configs")
     rows = cursor.fetchall()
     conn.close()
-    return {row['config_key']: row['config_value'] for row in rows}
+    return {row["config_key"]: row["config_value"] for row in rows}
+
 
 def update_global_configs(configs_dict):
     conn = get_db_connection()
     cursor = conn.cursor()
     for key, val in configs_dict.items():
-        cursor.execute("INSERT OR REPLACE INTO global_configs (config_key, config_value) VALUES (?, ?)", (key, str(val)))
+        cursor.execute(
+            "INSERT OR REPLACE INTO global_configs (config_key, config_value) VALUES (?, ?)",
+            (key, str(val)),
+        )
     conn.commit()
     conn.close()
     return True
 
+
 # ----------------- 数据源操作 -----------------
 
-# hyq: 2026-06-24 Modify get_all_sources sorting order to support sort_order
-# def get_all_sources():
-#     conn = get_db_connection()
-#     cursor = conn.cursor()
-#     cursor.execute("SELECT * FROM sync_sources ORDER BY id DESC")
-#     rows = cursor.fetchall()
-#     conn.close()
-#     return [dict(row) for row in rows]
+def _hydrate_source(row) -> dict:
+    d = dict(row)
+    raw_prot = d.get("protected_subdirs") or "[]"
+    if isinstance(raw_prot, str):
+        try:
+            d["protected_subdirs"] = json.loads(raw_prot)
+        except Exception:
+            d["protected_subdirs"] = [x.strip() for x in raw_prot.splitlines() if x.strip()]
+    if not isinstance(d["protected_subdirs"], list):
+        d["protected_subdirs"] = []
+    if not d.get("sync_group"):
+        d["sync_group"] = "others"
+    if d.get("enabled") is None:
+        d["enabled"] = 1
+    return d
 
-def get_all_sources():
+
+def get_all_sources(only_enabled: bool = False, sync_group: str = ""):
     conn = get_db_connection()
     cursor = conn.cursor()
-    # hyq: 2026-06-30 Modify sorting order to prioritize is_pinned DESC (pinned items first)
-    # cursor.execute("SELECT * FROM sync_sources ORDER BY sort_order ASC, id DESC")
-    cursor.execute("SELECT * FROM sync_sources ORDER BY is_pinned DESC, sort_order ASC, id DESC")
+    sql = "SELECT * FROM sync_sources"
+    conds = []
+    params = []
+    if only_enabled:
+        conds.append("COALESCE(enabled, 1) = 1")
+    if sync_group:
+        if sync_group == "monthly":
+            # "常规大库 / 月度大库" 代表除 daily 外的全部启用库（电影库 + 剧集库 + 其他）
+            conds.append("COALESCE(sync_group, 'others') != 'daily'")
+        else:
+            conds.append("sync_group = ?")
+            params.append(sync_group)
+    if conds:
+        sql += " WHERE " + " AND ".join(conds)
+    sql += " ORDER BY is_pinned DESC, sort_order ASC, id ASC"
+    cursor.execute(sql, params)
     rows = cursor.fetchall()
     conn.close()
-    return [dict(row) for row in rows]
+    return [_hydrate_source(row) for row in rows]
+
+
+def get_sources_by_ids(source_ids):
+    if not source_ids:
+        return []
+    conn = get_db_connection()
+    cursor = conn.cursor()
+    placeholders = ",".join("?" for _ in source_ids)
+    cursor.execute(
+        f"SELECT * FROM sync_sources WHERE id IN ({placeholders}) ORDER BY is_pinned DESC, sort_order ASC, id ASC",
+        list(source_ids),
+    )
+    rows = cursor.fetchall()
+    conn.close()
+    return [_hydrate_source(row) for row in rows]
+
+
+def get_source_by_id(source_id):
+    conn = get_db_connection()
+    cursor = conn.cursor()
+    cursor.execute("SELECT * FROM sync_sources WHERE id = ?", (source_id,))
+    row = cursor.fetchone()
+    conn.close()
+    return _hydrate_source(row) if row else None
+
 
 def update_sources_order(ordered_ids):
-    """根据前端传入的新 ID 顺序列表，批量更新对应的 sort_order，@author: hyq, @version: 2026-06-24"""
     conn = get_db_connection()
     cursor = conn.cursor()
     try:
@@ -297,8 +425,8 @@ def update_sources_order(ordered_ids):
     finally:
         conn.close()
 
+
 def toggle_pin_source(source_id):
-    """切换指定同步源的置顶状态 (is_pinned)，@author: hyq, @version: 2026-06-30"""
     conn = get_db_connection()
     cursor = conn.cursor()
     try:
@@ -306,66 +434,71 @@ def toggle_pin_source(source_id):
         row = cursor.fetchone()
         if not row:
             return False, "同步源不存在"
-        new_val = 1 if row['is_pinned'] == 0 else 0
+        new_val = 1 if row["is_pinned"] == 0 else 0
         cursor.execute("UPDATE sync_sources SET is_pinned = ? WHERE id = ?", (new_val, source_id))
         conn.commit()
         return True, "取消置顶成功" if new_val == 0 else "置顶成功"
     except Exception as e:
-        print(f"[DB] 切换置顶状态异常: {e}")
         return False, f"更新置顶失败: {e}"
     finally:
         conn.close()
 
-def get_source_by_id(source_id):
-    conn = get_db_connection()
-    cursor = conn.cursor()
-    cursor.execute("SELECT * FROM sync_sources WHERE id = ?", (source_id,))
-    row = cursor.fetchone()
-    conn.close()
-    return dict(row) if row else None
 
-# hyq: 2026-06-24 Modify add_sync_source and update_sync_source to support drive_type field
-# def add_sync_source(name, gd_path, strm_path, remote_path, sync_metadata=1):
-#     conn = get_db_connection()
-#     cursor = conn.cursor()
-#     try:
-#         cursor.execute(
-#             "INSERT INTO sync_sources (name, gd_path, strm_path, remote_path, sync_metadata) VALUES (?, ?, ?, ?, ?)",
-#             (name, gd_path, strm_path, remote_path, sync_metadata)
-#         )
-#         conn.commit()
-#         success, msg = True, "添加源成功"
-#     except sqlite3.IntegrityError:
-#         success, msg = False, f"源名称 '{name}' 已存在"
-#     finally:
-#         conn.close()
-#     return success, msg
-# 
-# def update_sync_source(source_id, name, gd_path, strm_path, remote_path, sync_metadata=1):
-#     conn = get_db_connection()
-#     cursor = conn.cursor()
-#     try:
-#         cursor.execute(
-#             "UPDATE sync_sources SET name = ?, gd_path = ?, strm_path = ?, remote_path = ?, sync_metadata = ? WHERE id = ?",
-#             (name, gd_path, strm_path, remote_path, sync_metadata, source_id)
-#         )
-#         conn.commit()
-#         success, msg = True, "修改源成功"
-#     except sqlite3.IntegrityError:
-#         success, msg = False, f"源名称 '{name}' 已被占用"
-#     finally:
-#         conn.close()
-#     return success, msg
-
-# hyq: 2026-06-30 Modify add_sync_source to support is_pinned parameter
-# def add_sync_source(name, gd_path, strm_path, remote_path, sync_metadata=1, drive_type='GoogleDrive'):
-def add_sync_source(name, gd_path, strm_path, remote_path, sync_metadata=1, drive_type='GoogleDrive', is_pinned=0):
+def toggle_enable_source(source_id):
     conn = get_db_connection()
     cursor = conn.cursor()
     try:
+        cursor.execute("SELECT COALESCE(enabled, 1) AS enabled FROM sync_sources WHERE id = ?", (source_id,))
+        row = cursor.fetchone()
+        if not row:
+            return False, "同步源不存在"
+        new_val = 0 if row["enabled"] else 1
+        cursor.execute("UPDATE sync_sources SET enabled = ? WHERE id = ?", (new_val, source_id))
+        conn.commit()
+        return True, "已启用（参与全库同步）" if new_val else "已停用（跳过全库同步）"
+    except Exception as e:
+        return False, f"切换状态失败: {e}"
+    finally:
+        conn.close()
+
+
+def add_sync_source(
+    name,
+    gd_path,
+    strm_path,
+    remote_path,
+    sync_metadata=1,
+    drive_type="GoogleDrive",
+    is_pinned=0,
+    sync_group="others",
+    library_label="",
+    enabled=1,
+    protected_subdirs=None,
+):
+    conn = get_db_connection()
+    cursor = conn.cursor()
+    try:
+        cursor.execute("SELECT COALESCE(MAX(sort_order), -1) + 1 FROM sync_sources")
+        next_order = cursor.fetchone()[0]
         cursor.execute(
-            "INSERT INTO sync_sources (name, gd_path, strm_path, remote_path, sync_metadata, drive_type, is_pinned) VALUES (?, ?, ?, ?, ?, ?, ?)",
-            (name, gd_path, strm_path, remote_path, sync_metadata, drive_type, is_pinned)
+            """INSERT INTO sync_sources
+               (name, gd_path, strm_path, remote_path, sync_metadata, sort_order,
+                drive_type, is_pinned, sync_group, library_label, enabled, protected_subdirs)
+               VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+            (
+                name,
+                gd_path,
+                strm_path,
+                remote_path,
+                sync_metadata,
+                next_order,
+                drive_type,
+                is_pinned,
+                sync_group if sync_group in VALID_GROUPS else "others",
+                library_label or "",
+                1 if enabled else 0,
+                _serialize_protected(protected_subdirs),
+            ),
         )
         conn.commit()
         success, msg = True, "添加源成功"
@@ -375,15 +508,44 @@ def add_sync_source(name, gd_path, strm_path, remote_path, sync_metadata=1, driv
         conn.close()
     return success, msg
 
-# hyq: 2026-06-30 Modify update_sync_source to support is_pinned parameter
-# def update_sync_source(source_id, name, gd_path, strm_path, remote_path, sync_metadata=1, drive_type='GoogleDrive'):
-def update_sync_source(source_id, name, gd_path, strm_path, remote_path, sync_metadata=1, drive_type='GoogleDrive', is_pinned=0):
+
+def update_sync_source(
+    source_id,
+    name,
+    gd_path,
+    strm_path,
+    remote_path,
+    sync_metadata=1,
+    drive_type="GoogleDrive",
+    is_pinned=0,
+    sync_group="others",
+    library_label="",
+    enabled=1,
+    protected_subdirs=None,
+):
     conn = get_db_connection()
     cursor = conn.cursor()
     try:
         cursor.execute(
-            "UPDATE sync_sources SET name = ?, gd_path = ?, strm_path = ?, remote_path = ?, sync_metadata = ?, drive_type = ?, is_pinned = ? WHERE id = ?",
-            (name, gd_path, strm_path, remote_path, sync_metadata, drive_type, is_pinned, source_id)
+            """UPDATE sync_sources SET
+               name = ?, gd_path = ?, strm_path = ?, remote_path = ?, sync_metadata = ?,
+               drive_type = ?, is_pinned = ?, sync_group = ?, library_label = ?,
+               enabled = ?, protected_subdirs = ?
+               WHERE id = ?""",
+            (
+                name,
+                gd_path,
+                strm_path,
+                remote_path,
+                sync_metadata,
+                drive_type,
+                is_pinned,
+                sync_group if sync_group in VALID_GROUPS else "others",
+                library_label or "",
+                1 if enabled else 0,
+                _serialize_protected(protected_subdirs),
+                source_id,
+            ),
         )
         conn.commit()
         success, msg = True, "修改源成功"
@@ -393,6 +555,7 @@ def update_sync_source(source_id, name, gd_path, strm_path, remote_path, sync_me
         conn.close()
     return success, msg
 
+
 def delete_sync_source(source_id):
     conn = get_db_connection()
     cursor = conn.cursor()
@@ -401,36 +564,77 @@ def delete_sync_source(source_id):
     conn.close()
     return True
 
+
 # ----------------- 任务历史操作 -----------------
 
-def create_sync_task(trigger_type, force_update):
+def create_sync_task(trigger_type, force_update, target_scope="all", target_label="全库同步", dry_run=False):
     conn = get_db_connection()
     cursor = conn.cursor()
     start_time = datetime.datetime.now().strftime("%Y-%m-%d %H:%M:%S")
     cursor.execute(
-        "INSERT INTO sync_tasks (status, trigger_type, start_time, force_update) VALUES (?, ?, ?, ?)",
-        ("running", trigger_type, start_time, 1 if force_update else 0)
+        """INSERT INTO sync_tasks
+           (status, trigger_type, target_scope, target_label, dry_run, start_time, force_update)
+           VALUES (?, ?, ?, ?, ?, ?, ?)""",
+        (
+            "running",
+            trigger_type,
+            target_scope,
+            target_label,
+            1 if dry_run else 0,
+            start_time,
+            1 if force_update else 0,
+        ),
     )
     task_id = cursor.lastrowid
     conn.commit()
     conn.close()
     return task_id
 
-def finish_sync_task(task_id, status, items_parsed=0, strm_written=0, files_removed=0, dirs_removed=0, metadata_synced=0, elapsed_time=0.0, log_file=""):
+
+def finish_sync_task(
+    task_id,
+    status,
+    items_parsed=0,
+    strm_written=0,
+    strm_updated=0,
+    files_removed=0,
+    mediainfo_removed=0,
+    dirs_removed=0,
+    metadata_synced=0,
+    elapsed_time=0.0,
+    log_file="",
+    summary_json="",
+):
     conn = get_db_connection()
     cursor = conn.cursor()
     end_time = datetime.datetime.now().strftime("%Y-%m-%d %H:%M:%S")
     cursor.execute(
-        """UPDATE sync_tasks SET 
-            status = ?, end_time = ?, items_parsed = ?, strm_written = ?, 
-            files_removed = ?, dirs_removed = ?, metadata_synced = ?, elapsed_time = ?, log_file = ?
+        """UPDATE sync_tasks SET
+            status = ?, end_time = ?, items_parsed = ?, strm_written = ?, strm_updated = ?,
+            files_removed = ?, mediainfo_removed = ?, dirs_removed = ?, metadata_synced = ?,
+            elapsed_time = ?, log_file = ?, summary_json = ?
            WHERE id = ?""",
-        (status, end_time, items_parsed, strm_written, files_removed, dirs_removed, metadata_synced, elapsed_time, log_file, task_id)
+        (
+            status,
+            end_time,
+            items_parsed,
+            strm_written,
+            strm_updated,
+            files_removed,
+            mediainfo_removed,
+            dirs_removed,
+            metadata_synced,
+            elapsed_time,
+            log_file,
+            summary_json,
+            task_id,
+        ),
     )
     conn.commit()
     conn.close()
 
-def get_sync_tasks(limit=10):
+
+def get_sync_tasks(limit=20):
     conn = get_db_connection()
     cursor = conn.cursor()
     cursor.execute("SELECT * FROM sync_tasks ORDER BY id DESC LIMIT ?", (limit,))
@@ -438,7 +642,7 @@ def get_sync_tasks(limit=10):
     conn.close()
     return [dict(row) for row in rows]
 
-# hyq: 2026-06-23 Add get_sync_task_by_id to support single task query
+
 def get_sync_task_by_id(task_id):
     conn = get_db_connection()
     cursor = conn.cursor()
@@ -447,5 +651,5 @@ def get_sync_task_by_id(task_id):
     conn.close()
     return dict(row) if row else None
 
-# 初始化数据库
+
 init_db()

@@ -3,13 +3,10 @@
 <head>
     <meta charset="UTF-8">
     <meta name="viewport" content="width=device-width, initial-scale=1.0">
-    <title>控制面板 - STRM 视频同步</title>
-    <!-- hyq: 2026-06-23 Modify for CSS cache buster -->
-    <!-- <link rel="stylesheet" href="/static/css/style.css"> -->
-    <link rel="stylesheet" href="/static/css/style.css?v=20260623_04">
+    <title>控制面板 - GD STRM 全库同步 v2</title>
+    <link rel="stylesheet" href="/static/css/style.css?v=20261210_v2">
 </head>
 <body data-sidebar="expanded">
-    <!-- hyq: 2026-06-23 Add inline theme initialization script to prevent light-theme flash -->
     <script>
         (function() {
             const savedTheme = localStorage.getItem("themeState");
@@ -21,10 +18,12 @@
             }
         })();
     </script>
+
     <!-- 侧边栏 -->
     <aside class="sidebar">
         <div class="sidebar-brand">
             <span>⚡ STRM Sync</span>
+            <small class="brand-ver">v2.0</small>
         </div>
         <ul class="sidebar-menu">
             <li class="menu-item active" data-target="dashboard">
@@ -52,22 +51,23 @@
     <!-- 主工作区 -->
     <div class="main-wrapper">
         <div class="content-container">
-            
+
             <!-- 1. 状态看板 -->
             <section id="dashboardSection" class="page-section">
                 <h1>系统运行状态</h1>
-                <p class="subtitle">实时监控您的 STRM 镜像同步与系统负载</p>
-                
-                <div class="stat-group">
+                <p class="subtitle">GD Emby 全库高效率 STRM 镜像同步（同盘合并 fast-list · 差量非视频直下 · 防误删熔断）</p>
+
+                <div class="stat-group stat-group-5">
                     <div class="stat-card">
                         <div class="stat-icon">📁</div>
                         <div class="stat-info">
                             <h4>同步数据源</h4>
                             <p id="statSourceCount">0 个</p>
+                            <small id="statSourceSub" class="stat-sub">日常 0 / 月度 0</small>
                         </div>
                     </div>
                     <div class="stat-card">
-                        <div class="stat-icon">🔄</div>
+                        <div class="stat-icon">🎬</div>
                         <div class="stat-info">
                             <h4>最近解析视频</h4>
                             <p id="statParsed">0</p>
@@ -76,81 +76,122 @@
                     <div class="stat-card">
                         <div class="stat-icon">✏️</div>
                         <div class="stat-info">
-                            <h4>最近写入 STRM</h4>
+                            <h4>最近写入/更新 STRM</h4>
                             <p id="statWritten">0</p>
                         </div>
                     </div>
                     <div class="stat-card">
                         <div class="stat-icon">📄</div>
                         <div class="stat-info">
-                            <h4>最近同步元数据</h4>
+                            <h4>最近下载非视频</h4>
                             <p id="statMetadata">0</p>
                         </div>
                     </div>
                     <div class="stat-card">
                         <div class="stat-icon">🗑️</div>
                         <div class="stat-info">
-                            <h4>最近清理孤儿文件</h4>
+                            <h4>最近清理孤儿/已删</h4>
                             <p id="statRemoved">0</p>
                         </div>
                     </div>
                 </div>
 
-                <div class="grid-3">
-                    <!-- 快捷操作卡片 -->
-                    <div class="card" style="display: flex; flex-direction: column; justify-content: center;">
-                        <h3 style="margin-bottom: 12px;">同步任务控制</h3>
-                        <p style="font-size: 13px; color: var(--text-muted); margin-bottom: 24px; line-height: 1.5;">
-                            您可以手动触发全量同步。系统将动态读取最新的配置项，调用多线程加速。
+                <div class="grid-3 dash-control-grid">
+                    <!-- 同步任务控制中心 -->
+                    <div class="card">
+                        <div style="display:flex; justify-content:space-between; align-items:center; margin-bottom:10px;">
+                            <h3 style="margin:0;">同步任务控制中心</h3>
+                            <span class="status-badge status-running" style="font-size:10px;">同盘合并加速</span>
+                        </div>
+                        <p style="font-size: 13px; color: var(--text-muted); margin-bottom: 16px; line-height: 1.55;">
+                            支持一键跑完全部启用库查漏补缺，也可按 <strong>日常高频库</strong> 或 <strong>常规大库（非日常）</strong> 分组触发；单库及细分类同步请切到「同步源管理」。
                         </p>
-                        <div style="display: flex; gap: 10px;">
-                            <button id="runSyncBtn" class="btn btn-primary">🚀 开始同步</button>
-                            <button id="runSyncForceBtn" class="btn btn-secondary">⚡ 强刷缓存同步</button>
+
+                        <!-- 执行模式快捷开关 -->
+                        <div class="sync-options-bar">
+                            <label class="option-pill" title="重新调用 rclone lsjson 获取云盘实时文件；取消勾选则复用本地缓存">
+                                <input type="checkbox" id="optForceRefresh" checked>
+                                <span>⚡ 强刷云盘</span>
+                            </label>
+                            <label class="option-pill pill-info" title="只拉取云盘与本地比对，输出差异清单，不增删改任何文件">
+                                <input type="checkbox" id="optDryRun">
+                                <span>🔍 只读预览</span>
+                            </label>
+                            <label class="option-pill" title="同步完成后将实际变更的目录温和分批推送给 GD Emby 刷新">
+                                <input type="checkbox" id="optNotifyEmby">
+                                <span>🔔 通知 Emby</span>
+                            </label>
+                            <label class="option-pill pill-warn" title="当单库拟删超过熔断阈值(默认>20%且>200)时强制放行删除">
+                                <input type="checkbox" id="optForceDelete">
+                                <span>🔓 突破熔断</span>
+                            </label>
+                        </div>
+
+                        <div class="sync-action-row">
+                            <button id="runAllSyncBtn" class="btn btn-primary">🌐 全库一次跑</button>
+                            <button id="runDailySyncBtn" class="btn btn-accent">📅 日常高频库</button>
+                            <button id="runMonthlySyncBtn" class="btn btn-secondary">📦 常规大库</button>
                             <button id="stopSyncBtn" class="btn btn-danger" style="display: none;">🛑 终止</button>
                         </div>
-                        <div id="syncStatusTip" style="margin-top: 15px; font-size: 13px; font-weight: 600; display: none;"></div>
+                        <div id="syncStatusTip" style="margin-top: 14px; font-size: 13px; font-weight: 600; display: none;"></div>
                     </div>
 
-                    <!-- 运行信息卡片 -->
+                    <!-- 定时自动同步卡片 -->
                     <div class="card">
-                        <h3 style="margin-bottom: 12px;">定时自动同步</h3>
-                        <p style="font-size: 13px; color: var(--text-muted); margin-bottom: 16px; line-height: 1.5;">
-                            定时引擎已启动。如需修改定时频率，请前往 <strong>系统设置</strong> 修改。
+                        <h3 style="margin-bottom: 10px;">定时自动同步</h3>
+                        <p style="font-size: 13px; color: var(--text-muted); margin-bottom: 14px; line-height: 1.5;">
+                            支持「日常高频库」与「全库查漏巡检」两套独立 Cron，留空即为关闭。可在 <strong>系统设置</strong> 修改。
                         </p>
-                        <div style="background: rgba(0,0,0,0.02); padding: 12px; border-radius: 8px; font-size: 13px;">
-                            <div style="margin-bottom: 8px; display: flex; justify-content: space-between;">
-                                <span style="color: var(--text-muted);">当前触发规则 (Cron)</span>
-                                <strong id="dashCronText">-</strong>
+                        <div class="schedule-info-box">
+                            <div class="schedule-row">
+                                <span class="schedule-label">📅 日常库 Cron (daily)</span>
+                                <strong id="dashDailyCronText">已关闭</strong>
                             </div>
-                            <div style="display: flex; justify-content: space-between;">
-                                <span style="color: var(--text-muted);">下一次同步机制</span>
-                                <span id="dashCronStatus" class="status-badge status-success" style="font-size:10px;">等待调度</span>
+                            <div class="schedule-row sub">
+                                <span class="schedule-label">下次触发</span>
+                                <span id="dashDailyNextRun">-</span>
+                            </div>
+                            <div class="schedule-divider"></div>
+                            <div class="schedule-row">
+                                <span class="schedule-label">🌐 主定时 Cron (<span id="dashMainScopeText">全库</span>)</span>
+                                <strong id="dashMainCronText">已关闭</strong>
+                            </div>
+                            <div class="schedule-row sub">
+                                <span class="schedule-label">状态 / 下次触发</span>
+                                <span style="display:flex; align-items:center; gap:6px;">
+                                    <span id="dashMainNextRun" style="font-size:12px;">-</span>
+                                    <span id="dashCronStatus" class="status-badge status-stopped" style="font-size:10px;">已暂停</span>
+                                </span>
                             </div>
                         </div>
                     </div>
                 </div>
 
                 <!-- 历史执行记录表 -->
-                <div class="card" style="margin-top: 25px;">
-                    <h3>最近同步历史</h3>
+                <div class="card" style="margin-top: 22px;">
+                    <div style="display:flex; justify-content:space-between; align-items:center;">
+                        <h3 style="margin:0;">最近同步历史</h3>
+                        <small style="color: var(--text-muted); font-size: 12px;">点击「查看」可在控制台直接回看该次任务完整日志</small>
+                    </div>
                     <div class="table-responsive">
                         <table class="table-custom">
                             <thead>
                                 <tr>
                                     <th>任务ID</th>
+                                    <th>目标范围</th>
                                     <th>触发方式</th>
                                     <th>状态</th>
-                                    <th>解析条数</th>
-                                    <th>写入数</th>
-                                    <th>清理数</th>
-                                    <th>运行耗时</th>
+                                    <th>解析视频</th>
+                                    <th>写入STRM (非视频)</th>
+                                    <th>清理数 (MI/空目录)</th>
+                                    <th>耗时</th>
                                     <th>开始时间</th>
                                     <th>日志</th>
                                 </tr>
                             </thead>
                             <tbody id="taskHistoryBody">
                                 <tr>
-                                    <td colspan="9" style="text-align: center; color: var(--text-muted);">暂无执行记录</td>
+                                    <td colspan="10" style="text-align: center; color: var(--text-muted);">暂无执行记录</td>
                                 </tr>
                             </tbody>
                         </table>
@@ -160,41 +201,70 @@
 
             <!-- 2. 同步源管理 -->
             <section id="sourcesSection" class="page-section" style="display: none;">
-                <div class="sources-header">
+                <div class="sources-header" style="flex-wrap: wrap; gap: 12px;">
                     <div>
                         <h1>同步源管理</h1>
-                        <p class="subtitle" style="margin-bottom:0;">配置谷歌云盘目录与本地 .strm 文件夹映射</p>
+                        <p class="subtitle" style="margin-bottom:0;">管理云盘与本地 .strm 媒体库映射，支持单库独立跑、按分类跑、多选批量跑与全库一次跑</p>
                     </div>
-                    <button id="addSourceBtn" class="btn btn-primary">➕ 新增同步源</button>
+                    <div style="display:flex; gap:8px; flex-wrap:wrap;">
+                        <button id="srcRunAllBtn" class="btn btn-primary" style="padding:9px 14px; font-size:13px;">🌐 全库一次跑</button>
+                        <button id="srcRunDailyBtn" class="btn btn-accent" style="padding:9px 14px; font-size:13px;">📅 同步日常库</button>
+                        <button id="exportSourcesBtn" class="btn btn-secondary" style="padding:9px 12px; font-size:13px;" title="导出全部同步源为 JSON 配置文件备份">📤 导出</button>
+                        <button id="importSourcesBtn" class="btn btn-secondary" style="padding:9px 12px; font-size:13px;" title="从 JSON 文件批量导入同步源">📥 导入</button>
+                        <input type="file" id="importSourcesFile" accept=".json,application/json" style="display:none;">
+                        <button id="addSourceBtn" class="btn btn-secondary" style="padding:9px 14px; font-size:13px;">➕ 新增源</button>
+                    </div>
                 </div>
-                
+
+                <!-- 多选批量操作条 -->
+                <div id="batchSelectBar" class="batch-bar" style="display: none;">
+                    <div style="display:flex; align-items:center; gap:10px;">
+                        <span>✅ 已选中 <strong id="batchSelectedCount">0</strong> 个同步源</span>
+                    </div>
+                    <div style="display:flex; gap:8px; flex-wrap:wrap;">
+                        <button id="batchDryRunBtn" class="btn btn-secondary" style="padding:6px 12px; font-size:12px;">🔍 仅预览选中</button>
+                        <button id="batchRunSelectedBtn" class="btn btn-primary" style="padding:6px 12px; font-size:12px;">⚡ 强刷同步选中</button>
+                        <button id="batchClearBtn" class="btn btn-secondary" style="padding:6px 10px; font-size:12px;">取消勾选</button>
+                    </div>
+                </div>
+
                 <div class="sources-layout">
-                    <!-- 左侧子菜单：网盘类型分类 -->
+                    <!-- 左侧子菜单：分组筛选 -->
                     <aside class="sources-sidebar">
                         <ul class="sources-sidebar-menu" id="sourcesSidebarMenu">
-                            <li class="sources-sidebar-item active" data-type="all">📂 全部源</li>
-                            <li class="sources-sidebar-item" data-type="GoogleDrive">
-                                <svg viewBox="0 0 64 64" width="16" height="16" style="display: inline-block; vertical-align: middle;">
-                                    <path fill="#34A853" d="M18.3 8.8L0 40.5 10.7 59 29 27.3z"/>
-                                    <path fill="#FBBC05" d="M61 35.3L42.7 3.6H21.3l18.3 31.7H61z"/>
-                                    <path fill="#4285F4" d="M28.7 40.5L18 59h35.3L64 40.5H28.7z"/>
-                                </svg>
-                                Google Drive
+                            <li class="sources-sidebar-item active" data-filter="all">
+                                <span>📂 全部源</span>
+                                <span class="sidebar-count" id="cntAll">0</span>
                             </li>
-                            <!-- hyq: 2026-06-24 Hide other drive types for Google Drive adaptation only -->
-                            <!--
-                            <li class="sources-sidebar-item" data-type="115">🔥 115 网盘</li>
-                            <li class="sources-sidebar-item" data-type="OneDrive">☁️ OneDrive</li>
-                            <li class="sources-sidebar-item" data-type="Alipan">🍊 阿里云盘</li>
-                            <li class="sources-sidebar-item" data-type="Others">📦 其他网盘</li>
-                            -->
+                            <li class="sources-sidebar-item" data-filter="daily">
+                                <span>📅 日常高频</span>
+                                <span class="sidebar-count" id="cntDaily">0</span>
+                            </li>
+                            <li class="sources-sidebar-item" data-filter="movies">
+                                <span>🎬 电影库</span>
+                                <span class="sidebar-count" id="cntMovies">0</span>
+                            </li>
+                            <li class="sources-sidebar-item" data-filter="series">
+                                <span>📺 剧集库</span>
+                                <span class="sidebar-count" id="cntSeries">0</span>
+                            </li>
+                            <li class="sources-sidebar-item" data-filter="others">
+                                <span>🎵 其他</span>
+                                <span class="sidebar-count" id="cntOthers">0</span>
+                            </li>
                         </ul>
+                        <button id="runCurrentCategoryBtn" class="btn btn-secondary" style="width:100%; margin-top:12px; padding:8px 10px; font-size:12px; display:none;">
+                            ⚡ 同步当前分类
+                        </button>
+                        <div class="sidebar-tip">
+                            💡 提示：勾选多个卡片可批量同步；拖动卡片可自定义排序；置顶源固定显示在最前。
+                        </div>
                     </aside>
-                    
+
                     <!-- 右侧卡片网格 -->
                     <div class="sources-main">
                         <div class="source-grid" id="sourceGridContainer">
-                            <!-- 同步源卡片列表动态渲染 -->
+                            <!-- 动态渲染 -->
                         </div>
                     </div>
                 </div>
@@ -202,14 +272,20 @@
 
             <!-- 3. 实时日志 -->
             <section id="consoleSection" class="page-section" style="display: none;">
-                <h1>运行控制台</h1>
-                <p class="subtitle">流式传输 rclone 及 strm 解析同步控制日志</p>
-                
+                <div style="display:flex; justify-content:space-between; align-items:center; flex-wrap:wrap; gap:12px; margin-bottom:20px;">
+                    <div>
+                        <h1 style="margin-bottom:4px;">运行控制台</h1>
+                        <p class="subtitle" style="margin-bottom:0;">流式传输 rclone 同盘 fast-list 拉取、STRM 差量写入、非视频定向下载与清理详情</p>
+                    </div>
+                    <button class="btn btn-danger" id="consoleStopBtn" style="display:none; padding:8px 14px; font-size:13px;">🛑 终止当前任务</button>
+                </div>
+
                 <div class="console-wrapper">
                     <div class="console-header">
                         <div class="console-title">
                             <span class="console-dot" id="consoleStatusDot"></span>
                             <span id="consoleStatusText">已就绪</span>
+                            <span id="consoleTaskBadge" class="status-badge status-running" style="display:none; margin-left:8px; font-size:10px;"></span>
                         </div>
                         <div class="console-actions">
                             <button class="console-btn" id="clearConsoleBtn">🧹 清屏</button>
@@ -217,7 +293,7 @@
                         </div>
                     </div>
                     <div class="console-body" id="consoleLogsBody">
-                        <div class="log-line log-info">控制台已准备就绪，点击主页的“立即同步”可以在此处监控实时输出。</div>
+                        <div class="log-line log-info">控制台已准备就绪，在「状态看板」或「同步源管理」触发同步即可实时监控输出。</div>
                     </div>
                 </div>
             </section>
@@ -225,58 +301,127 @@
             <!-- 4. 系统设置 -->
             <section id="settingsSection" class="page-section" style="display: none;">
                 <h1>全局系统设置</h1>
-                <p class="subtitle">调整同步引擎性能参数及管理访问安全</p>
-                
-                <div class="grid-3" style="grid-template-columns: 1fr 1fr; align-items: start;">
-                    <!-- 性能设置 -->
-                    <div class="card">
-                        <h3 style="margin-bottom: 20px; border-bottom: 1px solid var(--border); padding-bottom: 10px;">⚙️ 性能配置</h3>
-                        <form id="settingsForm">
-                            <div class="form-group">
-                                <label for="workerConcurrency">写入并发线程数 (WORKER_CONCURRENCY)</label>
-                                <input type="number" id="workerConcurrency" class="form-control" min="1" max="128" required>
-                                <small style="color: var(--text-muted); font-size:11px; margin-top:4px; display:block;">单个同步源内部并行创建并写入 strm 文件的线程数，适合小文件高并发写入。</small>
-                            </div>
-                            <div class="form-group">
-                                <label for="batchWriteSize">批量写入区块大小 (BATCH_WRITE_SIZE)</label>
-                                <input type="number" id="batchWriteSize" class="form-control" min="10" max="5000" required>
-                            </div>
-                            <div class="form-group">
-                                <label for="sourceConcurrency">源级并发数 (SOURCE_CONCURRENCY)</label>
-                                <input type="number" id="sourceConcurrency" class="form-control" min="1" max="20" required>
-                                <small style="color: var(--text-muted); font-size:11px; margin-top:4px; display:block;">允许同时运行多少个同步源。太高可能导致 rclone lsjson 阻塞。</small>
-                            </div>
-                            <div class="form-group">
-                                <label for="cronExpression">自动同步定时 (Cron Expression)</label>
-                                <!-- hyq: 2026-06-23 Modify cronExpression to allow empty string (disable schedule) -->
-                                <!-- <input type="text" id="cronExpression" class="form-control" required placeholder="如: 0 3 * * *"> -->
-                                <input type="text" id="cronExpression" class="form-control" placeholder="如: 0 3 * * * (留空代表关闭定时同步)">
-                                <small style="color: var(--text-muted); font-size:11px; margin-top:4px; display:block;">格式: [分] [时] [日] [月] [周]。默认 `0 3 * * *` 为每天凌晨 3:00。留空可关闭定时。</small>
-                            </div>
-                            <div class="form-group">
-                                <label style="display: flex; align-items: center; gap: 8px; cursor: pointer; font-weight: 500;">
-                                    <input type="checkbox" id="cronForceUpdate" style="width: 16px; height: 16px; cursor: pointer;">
-                                    <span>定时同步时强制刷新缓存 (重新运行 rclone 获取云盘最新结构)</span>
-                                </label>
-                                <small style="color: var(--text-muted); font-size:11px; margin-top:4px; display:block;">开启后，定时触发的同步任务将重新运行 rclone 探测云盘最新文件（等同于强刷缓存同步），避免因使用旧缓存而漏掉新资源。</small>
-                            </div>
-                            <div class="form-group">
-                                <label for="metadataTypes">元数据文件后缀设置 (METADATA_TYPES)</label>
-                                <input type="text" id="metadataTypes" class="form-control" placeholder="如: nfo,jpg,jpeg,png,svg,ass,srt,sup,mp3,flac,wav,aac">
-                                <small style="color: var(--text-muted); font-size:11px; margin-top:4px; display:block;">以英文逗号分隔。同步源会把这些后缀的文件直接拷贝至本地。</small>
-                            </div>
-                            <button type="submit" class="btn btn-primary" style="margin-top: 10px;">💾 保存配置</button>
-                        </form>
-                    </div>
+                <p class="subtitle">配置并发性能、非视频同步策略、防误删熔断阈值、双定时计划与 Emby 增量通知</p>
 
-                    <!-- 修改密码 -->
-                    <div class="card">
-                        <h3 style="margin-bottom: 20px; border-bottom: 1px solid var(--border); padding-bottom: 10px;">🔐 安全修改密码</h3>
-                        <form id="passwordForm">
-                            <div class="form-group">
-                                <label for="oldPassword">当前原密码</label>
-                                <input type="password" id="oldPassword" class="form-control" required autocomplete="current-password">
+                <form id="settingsForm">
+                    <div class="grid-3" style="grid-template-columns: 1fr 1fr; align-items: start;">
+                        <!-- 左卡：同步引擎与安全熔断 -->
+                        <div class="card">
+                            <h3 style="margin-bottom: 18px; border-bottom: 1px solid var(--border); padding-bottom: 10px;">⚙️ 同步引擎与防误删策略</h3>
+
+                            <div class="form-row-3">
+                                <div class="form-group">
+                                    <label for="sourceConcurrency">Shared Drive 并行数</label>
+                                    <input type="number" id="sourceConcurrency" class="form-control" min="1" max="10" required>
+                                    <small class="form-hint">默认 4（建议与独立 SA / 团队盘数量匹配）</small>
+                                </div>
+                                <div class="form-group">
+                                    <label for="workerConcurrency">写入并发数</label>
+                                    <input type="number" id="workerConcurrency" class="form-control" min="1" max="128" required>
+                                </div>
+                                <div class="form-group">
+                                    <label for="batchWriteSize">写入批次</label>
+                                    <input type="number" id="batchWriteSize" class="form-control" min="10" max="5000" required>
+                                </div>
                             </div>
+
+                            <div class="form-group">
+                                <label for="syncOtherMode">非视频文件同步规则</label>
+                                <select id="syncOtherMode" class="form-control">
+                                    <option value="all_others">同步全部非视频文件（推荐：视频转 STRM，其他全部差量下载）</option>
+                                    <option value="whitelist">仅同步下方后缀白名单中的元数据/字幕文件</option>
+                                </select>
+                                <small class="form-hint">两种模式均采用内存 (Size, ModTime) 比对 + <code>--files-from-raw --no-traverse</code> 定向下载，无变更 0 次 copy。</small>
+                            </div>
+
+                            <div class="form-group">
+                                <label for="maxDownloadSizeMb">非视频单文件下载体积上限 (MB)</label>
+                                <input type="number" id="maxDownloadSizeMb" class="form-control" min="1" max="20480" required>
+                                <small class="form-hint">默认 500 MB，防止云盘混入超大非视频压缩包撑爆宿主机 SSD。</small>
+                            </div>
+
+                            <div class="form-group">
+                                <label for="metadataTypes">白名单后缀列表 (仅白名单模式生效)</label>
+                                <input type="text" id="metadataTypes" class="form-control" placeholder="nfo,jpg,jpeg,png,ass,srt,sup,...">
+                            </div>
+
+                            <div class="form-row-2">
+                                <div class="form-group">
+                                    <label for="maxDeleteRatio">防误删熔断比例 (0.01~1.0)</label>
+                                    <input type="number" id="maxDeleteRatio" class="form-control" step="0.05" min="0.01" max="1.0" required>
+                                    <small class="form-hint">默认 0.20（即单库拟删超 20%）</small>
+                                </div>
+                                <div class="form-group">
+                                    <label for="maxDeleteAbs">防误删熔断最小件数</label>
+                                    <input type="number" id="maxDeleteAbs" class="form-control" min="1" max="50000" required>
+                                    <small class="form-hint">同时超过比例与件数(默认 200)时熔断</small>
+                                </div>
+                            </div>
+                        </div>
+
+                        <!-- 右卡：双定时调度与 Emby 增量通知 -->
+                        <div class="card">
+                            <h3 style="margin-bottom: 18px; border-bottom: 1px solid var(--border); padding-bottom: 10px;">⏰ 双定时调度与 Emby 通知</h3>
+
+                            <div class="form-group">
+                                <label for="dailyCronExpression">📅 日常高频库定时 Cron (仅跑 daily 组，留空关闭)</label>
+                                <input type="text" id="dailyCronExpression" class="form-control" placeholder="例如: 30 23 * * * (每天23:30跑日常高频库)">
+                            </div>
+
+                            <div class="form-row-2">
+                                <div class="form-group">
+                                    <label for="cronExpression">🌐 主定时 Cron (留空关闭)</label>
+                                    <input type="text" id="cronExpression" class="form-control" placeholder="例如: 0 4 * * 0 (每周日凌晨4点)">
+                                </div>
+                                <div class="form-group">
+                                    <label for="cronTargetScope">主定时作用范围</label>
+                                    <select id="cronTargetScope" class="form-control">
+                                        <option value="all">全部启用库 (全量查漏)</option>
+                                        <option value="monthly">仅常规大库 (非日常库)</option>
+                                        <option value="daily">仅日常库 (daily 组)</option>
+                                    </select>
+                                </div>
+                            </div>
+
+                            <div class="form-group">
+                                <label class="inline-check">
+                                    <input type="checkbox" id="cronForceUpdate">
+                                    <span>定时同步时强制刷新云盘列表（推荐开启，确保感知删改）</span>
+                                </label>
+                            </div>
+
+                            <div style="border-top:1px solid var(--border); margin:16px 0; padding-top:14px;">
+                                <div class="form-group">
+                                    <label class="inline-check">
+                                        <input type="checkbox" id="notifyEmbyDefault">
+                                        <span>🔔 每次同步后默认温和通知 Emby 刷新变更目录（≤200 目录分批推送）</span>
+                                    </label>
+                                    <small id="embyEnvHint" class="form-hint"></small>
+                                </div>
+                                <div class="form-group">
+                                    <label for="embyBase">Emby 服务地址 (EMBY_BASE)</label>
+                                    <input type="text" id="embyBase" class="form-control" placeholder="例如: http://172.17.0.1:8096 或 http://host.docker.internal:8096">
+                                </div>
+                                <div class="form-group">
+                                    <label for="embyApiKey">Emby API Key</label>
+                                    <input type="password" id="embyApiKey" class="form-control" placeholder="填写 Emby 后台生成的 API Key（挂载 EMBY_ENV_FILE 时可留空）">
+                                </div>
+                            </div>
+
+                            <button type="submit" class="btn btn-primary" style="width:100%;">💾 保存全部系统配置</button>
+                        </div>
+                    </div>
+                </form>
+
+                <!-- 修改密码 -->
+                <div class="card" style="max-width: 560px; margin-top: 20px;">
+                    <h3 style="margin-bottom: 18px; border-bottom: 1px solid var(--border); padding-bottom: 10px;">🔐 安全修改管理员密码</h3>
+                    <form id="passwordForm">
+                        <div class="form-group">
+                            <label for="oldPassword">当前原密码</label>
+                            <input type="password" id="oldPassword" class="form-control" required autocomplete="current-password">
+                        </div>
+                        <div class="form-row-2">
                             <div class="form-group">
                                 <label for="newPassword">新密码</label>
                                 <input type="password" id="newPassword" class="form-control" required autocomplete="new-password">
@@ -285,9 +430,9 @@
                                 <label for="confirmPassword">确认新密码</label>
                                 <input type="password" id="confirmPassword" class="form-control" required autocomplete="new-password">
                             </div>
-                            <button type="submit" class="btn btn-danger" style="margin-top: 10px;">🔑 更新密码</button>
-                        </form>
-                    </div>
+                        </div>
+                        <button type="submit" class="btn btn-danger">🔑 更新密码</button>
+                    </form>
                 </div>
             </section>
 
@@ -296,79 +441,99 @@
 
     <!-- 新建/编辑同步源模态弹窗 -->
     <div class="modal-overlay" id="sourceModal">
-        <div class="modal-content" style="max-width: 580px;">
+        <div class="modal-content" style="max-width: 620px;">
             <div class="modal-header">
                 <h3 id="modalTitle">新增同步源</h3>
                 <button class="modal-close" id="modalCloseBtn">&times;</button>
             </div>
             <form id="sourceForm">
                 <input type="hidden" id="sourceId">
-                <!-- hyq: 2026-06-30 Add sourceIsPinned hidden input to retain pinned state when editing -->
                 <input type="hidden" id="sourceIsPinned" value="0">
 
-                <!-- hyq: 2026-06-23 Add modal-body container for vertical scrolling adaptivity -->
                 <div class="modal-body">
-                    <!-- 1. 网盘装载虚拟根路径选择与输入 -->
-                    <div style="background: rgba(16, 185, 129, 0.04); border: 1px dashed var(--border); padding: 12px; border-radius: 12px; margin-bottom: 14px;">
+                    <!-- 1. 网盘装载虚拟根路径 -->
+                    <div style="background: rgba(16, 185, 129, 0.04); border: 1px dashed var(--border); padding: 12px; border-radius: 12px; margin-bottom: 12px;">
                         <label style="font-size:11px; font-weight:700; color:var(--success); margin-bottom: 6px; display:block;">📂 快速选择本地装载路径 (/mnt 下的目录)</label>
                         <div id="gdSelectContainer" style="display:flex; flex-wrap:wrap; gap:8px;"></div>
                     </div>
                     <div class="form-group">
-                        <label for="sourceGd">网盘装载虚拟根路径 (SOURCE_GD)</label>
-                        <input type="text" id="sourceGd" class="form-control" required placeholder="例如: /mnt/emby4/emby_movies_now">
+                        <label for="sourceGd">网盘装载虚拟根路径 (.strm 内部前缀)</label>
+                        <input type="text" id="sourceGd" class="form-control" required placeholder="例如: /mnt/gd/movies">
                     </div>
 
-                    <!-- 2. 本地 STRM 路径选择与输入 -->
-                    <div style="background: rgba(96, 165, 250, 0.04); border: 1px dashed var(--border); padding: 12px; border-radius: 12px; margin-bottom: 14px;">
+                    <!-- 2. 本地 STRM 路径 -->
+                    <div style="background: rgba(96, 165, 250, 0.04); border: 1px dashed var(--border); padding: 12px; border-radius: 12px; margin-bottom: 12px;">
                         <label style="font-size:11px; font-weight:700; color:var(--primary); margin-bottom: 6px; display:block;">📂 快速选择 STRM 输出路径 (/mnt/strm 下的目录)</label>
                         <div id="strmSelectContainer" style="display:flex; flex-wrap:wrap; gap:8px;"></div>
                     </div>
                     <div class="form-group">
-                        <label for="sourceStrm">本地 STRM 生成基准文件夹 (SOURCE_STRM)</label>
-                        <input type="text" id="sourceStrm" class="form-control" required placeholder="例如: /mnt/strm/movies/now">
+                        <label for="sourceStrm">本地 STRM 生成基准文件夹</label>
+                        <input type="text" id="sourceStrm" class="form-control" required placeholder="例如: /mnt/strm/movies">
+                    </div>
+
+                    <div class="form-row-2">
+                        <div class="form-group">
+                            <label for="sourceName">同步源标识 (唯一英文)</label>
+                            <input type="text" id="sourceName" class="form-control" required placeholder="例如: movies_main" pattern="^[a-zA-Z0-9_-]+$">
+                        </div>
+                        <div class="form-group">
+                            <label for="sourceLibraryLabel">媒体库名称标签</label>
+                            <input type="text" id="sourceLibraryLabel" class="form-control" placeholder="例如: 电影库">
+                        </div>
                     </div>
 
                     <div class="form-group">
-                        <label for="sourceName">同步源标识 (唯一性英文，对应INI段名)</label>
-                        <input type="text" id="sourceName" class="form-control" required placeholder="例如: movies_now" pattern="^[a-zA-Z0-9_-]+$">
-                    </div>
-                    <div class="form-group">
-                        <label for="sourceCmd">rclone 网盘驱动指令相对路径 (SOURCE_CMD)</label>
+                        <label for="sourceCmd">rclone 云盘远端路径</label>
                         <div style="display: flex; gap: 8px;">
-                            <input type="text" id="sourceCmd" class="form-control" required placeholder="例如: emby4:/emby_movies_now" style="flex-grow: 1;">
+                            <input type="text" id="sourceCmd" class="form-control" required placeholder="例如: gdrive:/movies" style="flex-grow: 1;">
                             <button type="button" class="btn btn-secondary" id="testRcloneBtn" style="padding: 0 15px; font-size: 13px; flex-shrink: 0; white-space: nowrap;">🔌 测试连接</button>
                         </div>
-                        <div id="testRcloneResult" style="margin-top: 6px; font-size: 12px; display: none;"></div>
+                        <div id="testRcloneResult" style="margin-top: 6px; font-size: 12px; display: none; white-space: pre-wrap;"></div>
                     </div>
+
+                    <div class="form-row-2">
+                        <div class="form-group">
+                            <label for="sourceGroup">所属分类</label>
+                            <select id="sourceGroup" class="form-control">
+                                <option value="daily">📅 日常高频 (daily)</option>
+                                <option value="movies">🎬 电影库 (movies)</option>
+                                <option value="series">📺 剧集库 (series)</option>
+                                <option value="others" selected>🎵 其他 (others)</option>
+                            </select>
+                        </div>
+                        <div class="form-group">
+                            <label for="sourceDriveType">网盘类型</label>
+                            <select id="sourceDriveType" class="form-control">
+                                <option value="GoogleDrive">Google Drive</option>
+                            </select>
+                        </div>
+                    </div>
+
                     <div class="form-group">
-                        <label for="sourceDriveType">网盘类型 (Drive Type)</label>
-                        <select id="sourceDriveType" class="form-control">
-                            <option value="GoogleDrive">Google Drive</option>
-                            <!-- hyq: 2026-06-24 Hide other options in select dropdown for Google Drive adaptation only -->
-                            <!--
-                            <option value="115">115 网盘</option>
-                            <option value="OneDrive">OneDrive</option>
-                            <option value="Alipan">阿里云盘</option>
-                            <option value="Others">其他网盘</option>
-                            -->
-                        </select>
+                        <label for="sourceProtectedSubdirs">受保护子目录（每行一个相对路径，清理空目录时绝不删除）</label>
+                        <textarea id="sourceProtectedSubdirs" class="form-control" rows="3" placeholder="例如:&#10;Series_Part1&#10;Movies_2020s" style="font-family: 'JetBrains Mono', monospace; font-size: 12px;"></textarea>
                     </div>
-                    <div class="form-group checkbox-group" style="display: flex; align-items: center; gap: 8px; margin-top: 10px;">
-                        <input type="checkbox" id="sourceSyncMetadata" style="width: auto; margin: 0;" checked>
-                        <label for="sourceSyncMetadata" style="margin: 0; font-weight: normal; cursor: pointer;">是否同步元数据 (默认开启)</label>
+
+                    <div style="display:flex; gap:20px; flex-wrap:wrap; margin-top:6px;">
+                        <label class="inline-check">
+                            <input type="checkbox" id="sourceSyncMetadata" checked>
+                            <span>同步非视频文件（字幕/海报/NFO等）</span>
+                        </label>
+                        <label class="inline-check">
+                            <input type="checkbox" id="sourceEnabled" checked>
+                            <span>启用（参与「全库一次跑」与定时同步）</span>
+                        </label>
                     </div>
                 </div>
 
                 <div class="modal-footer">
                     <button type="button" class="btn btn-secondary" id="modalCancelBtn">取消</button>
-                    <button type="submit" class="btn btn-primary">保存源</button>
+                    <button type="submit" class="btn btn-primary">💾 保存源</button>
                 </div>
             </form>
         </div>
     </div>
 
-    <!-- hyq: 2026-06-23 Modify for JS cache buster -->
-    <!-- <script src="/static/js/app.js"></script> -->
-    <script src="/static/js/app.js?v=20260623_07"></script>
+    <script src="/static/js/app.js?v=20261210_v2"></script>
 </body>
 </html>

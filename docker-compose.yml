@@ -1,7 +1,7 @@
 # =================================================================
-# STRM 同步与控制面板 Docker Compose 配置文件
+# STRM 同步与控制面板 Docker Compose 配置文件 (v2.0)
 # @author: hyq
-# @version: 2026-06-23
+# @version: 2026-12-10
 # =================================================================
 
 version: '3.8'
@@ -13,21 +13,32 @@ services:
     restart: always
     ports:
       - "9000:8000"
+    extra_hosts:
+      # 允许容器内通过 host.docker.internal 访问宿主机 Emby（用于增量刷新通知）
+      - "host.docker.internal:host-gateway"
     environment:
-      # 宿主机上 emby 用户的 UID 和 GID，解决容器内外权限冲突问题，请根据 id emby 的实际结果替换
+      # 宿主机上 emby 用户的 UID 和 GID，解决容器内外权限冲突，请根据 id emby 的实际结果替换
       - EMBY_UID=998
       - EMBY_GID=997
-      # 动态配置容器内可以安全加载的谷歌盘挂载根路径与 STRM 生成根路径。
-      # 小白用户如果修改了下方 volumes 的挂载关系，只需在此对应修改即可，系统会自动适配！
+      # 容器内允许浏览与映射的安全根路径（需与下方 volumes 保持一致）
       - GD_ROOT=/mnt
       - STRM_ROOT=/mnt/strm
+      - TZ=Asia/Shanghai
+      # 可选：自定义 JWT 密钥（生产公网部署强烈建议修改）
+      # - JWT_SECRET=change_me_to_random_secret
+      # 可选：通过挂载 JSON 文件在首次启动时自动导入同步源预设
+      # - PRESETS_FILE=/app/cache/presets.json
+      # 可选：只读挂载外部 Emby 凭据文件（含 EMBY_BASE= 与 EMBY_API_KEY=）
+      # - EMBY_ENV_FILE=/app/emby.env
     volumes:
-      # 持久化缓存与日志数据，直接挂载在源目录下的 cache 和 logs 目录
+      # 持久化 SQLite 数据库、云盘索引缓存与按天滚动日志
       - ./cache:/app/cache
       - ./logs:/app/logs
-      # 挂载宿主机 rclone 配置文件目录 (只读)，确保容器内能识别远程网盘
+      # 挂载宿主机 rclone 配置文件目录 (只读)
       - /root/.config/rclone:/root/.config/rclone:ro
-      # 挂载宿主机 rclone 的 Service Account 证书目录 (只读)，防止 accounts 文件找不到，没使用SA的可以忽略此配置
+      # 挂载宿主机 rclone 的 Service Account 证书目录 (只读，未使用 SA 可删除此行)
       - /root/accounts:/root/accounts:ro
-      # 挂载宿主机的媒体根目录与 strm 目的目录
+      # 挂载宿主机的媒体根目录与 strm 输出目录 (请按实际路径修改)
       - /mnt:/mnt
+      # 可选：挂载 Emby 凭据文件供增量通知自动读取
+      # - /path/to/emby.env:/app/emby.env:ro
