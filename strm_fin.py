@@ -23,6 +23,7 @@ import argparse
 import concurrent.futures
 import json
 import os
+import re
 import subprocess
 import sys
 import tempfile
@@ -513,6 +514,7 @@ def sync_one_source(
         "circuit_breaker": False,
         "elapsed": 0.0,
         "changed_dirs": [],
+        "emby_updates": [],
     }
 
     target_uid, target_gid = detect_target_owner(strm_root)
@@ -580,6 +582,14 @@ def sync_one_source(
         os.makedirs(strm_root, exist_ok=True)
         safe_chown(strm_root, target_uid, target_gid)
     local_strms, local_mediainfos, local_others = scan_local_tree(strm_root)
+
+    # 记录同步前已存在的本地叶目录与媒体根目录（用于区分全新剧集 Created vs 已有剧集追更 Modified）
+    pre_existing_leaf_dirs: Set[str] = {
+        os.path.normpath(os.path.dirname(os.path.join(strm_root, rel))) for rel in local_strms
+    }
+    pre_existing_media_roots: Set[str] = {
+        resolve_media_root(d, strm_root) for d in pre_existing_leaf_dirs
+    }
 
     # 3. 远端空列表硬保护（防止接口异常清空本地 STRM）
     if len(expected_strms) == 0 and len(expected_others) == 0 and (len(local_strms) > 0 or len(local_others) > 0):
@@ -723,6 +733,15 @@ def sync_one_source(
         print(f"[{name}] WARNING: [CIRCUIT_BREAKER] {res['error']}")
         res["elapsed"] = round(time.monotonic() - t0, 3)
         res["changed_dirs"] = sorted(changed_dirs)
+        res["emby_updates"] = collapse_emby_updates(
+            changed_dirs=changed_dirs,
+            strm_root=strm_root,
+            pre_existing_leaf_dirs=pre_existing_leaf_dirs,
+            pre_existing_media_roots=pre_existing_media_roots,
+            dry_run=dry_run,
+            virtual_deleted_files=None,
+            expected_strms=expected_strms,
+        )
         return res
 
     for rel in del_strms:
@@ -782,6 +801,19 @@ def sync_one_source(
 
     res["elapsed"] = round(time.monotonic() - t0, 3)
     res["changed_dirs"] = sorted(changed_dirs)
+    res["emby_updates"] = collapse_emby_updates(
+        changed_dirs=changed_dirs,
+        strm_root=strm_root,
+        pre_existing_leaf_dirs=pre_existing_leaf_dirs,
+        pre_existing_media_roots=pre_existing_media_roots,
+        dry_run=dry_run,
+        virtual_deleted_files=(
+            {os.path.normpath(os.path.join(strm_root, p)) for p in (del_strms + del_others + del_mediainfos)}
+            if dry_run
+            else None
+        ),
+        expected_strms=expected_strms,
+    )
     tag = "[DRY-RUN] " if dry_run else ""
     print(
         f"[{name}] {tag}DONE. Videos: {res['items_parsed']:,}, "
@@ -793,26 +825,201 @@ def sync_one_source(
     return res
 
 
+MEDIA_ID_DIR_RE = re.compile(r"\{(?:tmdb|imdb|tvdb)-[^}]+\}", re.I)
+SEASON_OR_QUALITY_DIR_RE = re.compile(
+    r"^(?:S\d{1,4}|Season\s*\d+|Specials|SPs?|Extras?|Featurettes|"
+    r"(?:720p|1080[pi]|2160p|4K|UHD|HDR|HDR10|DV|SDR|REMUX|BluRay|WEB-?DL)(?:[.\-_ ].*)?)$",
+    re.I,
+)
+
+
+def resolve_media_root(abs_dir: str, strm_root: str) -> str:
+    """
+    将深层叶目录（如 .../某剧 (2025) {tmdb-123}/S01/1080p）解析到对应的剧集/电影媒体根目录：
+    1. 优先识别含 {tmdb-xxx} / {imdb-xxx} / {tvdb-xxx} 标签的祖先目录；
+    2. 否则逐级剥离尾部的季目录 (S01 / Season 1 / Specials) 与画质子目录 (1080p / 2160p.hdr)；
+    3. 若均不匹配，返回 abs_dir 自身。
+    """
+    root_norm = os.path.normpath(strm_root)
+    cur = os.path.normpath(abs_dir)
+    if cur == root_norm or not cur.startswith(root_norm + os.sep):
+        return cur
+
+    rel = os.path.relpath(cur, root_norm)
+    parts = [p for p in rel.split(os.sep) if p and p != "."]
+    if not parts:
+        return root_norm
+
+    # 规则 1：优先命中带 {tmdb-...}/{imdb-...}/{tvdb-...} 的目录段
+    for idx, seg in enumerate(parts):
+        if MEDIA_ID_DIR_RE.search(seg):
+            return os.path.normpath(os.path.join(root_norm, *parts[: idx + 1]))
+
+    # 规则 2：通用剥离尾部的画质/季目录
+    end = len(parts)
+    while end > 1 and SEASON_OR_QUALITY_DIR_RE.match(parts[end - 1]):
+        end -= 1
+    return os.path.normpath(os.path.join(root_norm, *parts[:end]))
+
+
+def collapse_emby_updates(
+    changed_dirs: Set[str],
+    strm_root: str,
+    pre_existing_leaf_dirs: Set[str],
+    pre_existing_media_roots: Set[str],
+    dry_run: bool,
+    virtual_deleted_files: Optional[Set[str]],
+    expected_strms: Dict[str, str],
+) -> List[Dict[str, str]]:
+    """
+    智能折叠单源内所有变更叶目录为最小 Emby 通知单元：
+    - 全新剧集/电影（同步前媒体根目录不存在） -> 折叠为 1 条媒体根目录 Created，避免 Emby 回溯扫整棵分类树；
+    - 整部剧/片被删（同步后该媒体根目录已无任何预期 .strm 或目录已清空） -> 折叠为 1 条媒体根目录 Deleted；
+    - 已有剧集仅 1 个已存在叶目录追更/改集 -> 精确保留该叶目录 Modified（最小扫库粒度）；
+    - 已有剧集新增了新季/新画质目录、删空了某个子目录、或同剧同时改动 >=2 个叶目录 -> 折叠为 1 条剧根目录 Modified。
+    """
+    if not changed_dirs:
+        return []
+
+    root_norm = os.path.normpath(strm_root)
+    # 计算同步后每个媒体根目录下是否仍有有效 .strm
+    live_media_roots: Set[str] = {
+        resolve_media_root(os.path.dirname(os.path.join(root_norm, rel)), root_norm)
+        for rel in expected_strms
+    }
+
+    by_media_root: Dict[str, List[str]] = defaultdict(list)
+    for d in changed_dirs:
+        dn = os.path.normpath(d)
+        if not dn or dn == root_norm:
+            continue
+        mroot = resolve_media_root(dn, root_norm)
+        by_media_root[mroot].append(dn)
+
+    updates: List[Dict[str, str]] = []
+    for mroot in sorted(by_media_root.keys()):
+        leaves = sorted(set(by_media_root[mroot]))
+        existed_before = mroot in pre_existing_media_roots
+        alive_after = mroot in live_media_roots
+
+        if not alive_after:
+            # 整个媒体根目录已无任何有效视频 -> 1 条 Deleted
+            updates.append({"Path": mroot, "UpdateType": "Deleted"})
+            continue
+
+        if not existed_before:
+            # 全新汇总进来的剧集/电影 -> 1 条剧根目录 Created
+            updates.append({"Path": mroot, "UpdateType": "Created"})
+            continue
+
+        # 已有剧集/电影发生局部变更
+        if len(leaves) == 1:
+            leaf = leaves[0]
+            leaf_alive = (os.path.exists(leaf) if not dry_run else True)
+            if leaf in pre_existing_leaf_dirs and leaf_alive:
+                # 已有剧集的已有季/画质目录追更 -> 精确推送该叶目录 Modified（最小扫库粒度）
+                updates.append({"Path": leaf, "UpdateType": "Modified"})
+            else:
+                # 已有剧集新增了新季/新画质目录，或删空了某旧画质目录 -> 推剧根目录 Modified
+                updates.append({"Path": mroot, "UpdateType": "Modified"})
+        else:
+            # 同一部剧同时改动了多个季/画质目录 -> 折叠为 1 条剧根目录 Modified
+            updates.append({"Path": mroot, "UpdateType": "Modified"})
+
+    return updates
+
+
+def _fetch_emby_library_locations(base: str, api_key: str) -> List[str]:
+    """拉取 Emby 全部已注册媒体库根路径，按路径长度降序排列便于最长前缀匹配。"""
+    try:
+        url = f"{base}/emby/Library/VirtualFolders?api_key={api_key}"
+        with urllib.request.urlopen(url, timeout=10) as resp:
+            data = json.loads(resp.read().decode("utf-8", errors="ignore"))
+        locs: Set[str] = set()
+        for vf in data or []:
+            for loc in vf.get("Locations") or []:
+                if loc:
+                    locs.add(os.path.normpath(loc))
+        return sorted(locs, key=len, reverse=True)
+    except Exception:
+        return []
+
+
+def _dedupe_created_by_emby_locations(
+    updates_list: List[Dict[str, str]],
+    emby_locations: List[str],
+) -> List[Dict[str, str]]:
+    """
+    结合 Emby 实际注册的媒体库根路径（VirtualFolders.Locations）做二次精准去重：
+    - 全新未入库的 Created 路径，Emby 内部必定向上回溯到最近已注册的 Location；
+      因此同属一个 Location 的多条 Created 合并为 1 条，彻底消除重复排队刷新几十次。
+    - 已有剧集的 Modified/Deleted 若未落在上述已触发整块刷新的 Location 内，保留精确单剧/单季路径（最小扫库）。
+    """
+    if not emby_locations:
+        return updates_list
+
+    def find_loc(path: str) -> Optional[str]:
+        pn = os.path.normpath(path)
+        for loc in emby_locations:
+            if pn == loc or pn.startswith(loc + os.sep):
+                return loc
+        return None
+
+    created_locs: Dict[str, str] = {}  # loc -> first representative Created path
+    kept: List[Dict[str, str]] = []
+
+    for item in updates_list:
+        if item["UpdateType"] == "Created":
+            loc = find_loc(item["Path"])
+            if loc:
+                if loc not in created_locs:
+                    created_locs[loc] = item["Path"]
+                continue
+        kept.append(item)
+
+    if not created_locs:
+        return updates_list
+
+    # 已被某 Location 的 Created 覆盖的同库 Modified/Deleted 无需重复触发
+    final_list: List[Dict[str, str]] = []
+    for loc in sorted(created_locs.keys()):
+        final_list.append({"Path": created_locs[loc], "UpdateType": "Created"})
+    for item in kept:
+        loc = find_loc(item["Path"])
+        if loc and loc in created_locs:
+            continue
+        final_list.append(item)
+
+    return final_list
+
+
 def notify_emby(all_results: Sequence[dict], gcfg: dict, dry_run: bool) -> None:
-    changed: Set[str] = set()
+    raw_leaf_count = sum(len(r.get("changed_dirs", [])) for r in all_results)
+    # 合并去重各源折叠后的通知条目（同路径优先级: Deleted < Modified < Created）
+    prio_map = {"Deleted": 1, "Modified": 2, "Created": 3}
+    merged: Dict[str, str] = {}
     for r in all_results:
-        for d in r.get("changed_dirs", []):
-            if d:
-                changed.add(d)
-    if not changed:
+        for item in r.get("emby_updates", []):
+            p = item.get("Path")
+            ut = item.get("UpdateType", "Modified")
+            if not p:
+                continue
+            if p not in merged or prio_map.get(ut, 2) > prio_map.get(merged[p], 0):
+                merged[p] = ut
+
+    if not merged:
         print("[EMBY] 本次无文件变动，无需通知 Emby。")
         return
 
-    sorted_dirs = sorted(changed)
-    if len(sorted_dirs) > 200:
-        print(
-            f"[EMBY] WARNING: 变更目录数 ({len(sorted_dirs)}) > 200，为保护 GD Emby SQLite WAL 已跳过逐目录推送，请按需在 Emby 后台手动扫描对应媒体库。"
-        )
-        return
+    updates_list = [{"Path": p, "UpdateType": merged[p]} for p in sorted(merged.keys())]
+    cnt_created = sum(1 for x in updates_list if x["UpdateType"] == "Created")
+    cnt_modified = sum(1 for x in updates_list if x["UpdateType"] == "Modified")
+    cnt_deleted = sum(1 for x in updates_list if x["UpdateType"] == "Deleted")
 
-    if dry_run:
-        print(f"[EMBY] [DRY-RUN] 将向 Emby 推送 {len(sorted_dirs)} 个变更目录刷新通知。")
-        return
+    print(
+        f"[EMBY] 智能目录折叠: {raw_leaf_count} 个变更叶目录 -> {len(updates_list)} 条精准媒体通知 "
+        f"(新增 Created: {cnt_created}, 更新 Modified: {cnt_modified}, 删除 Deleted: {cnt_deleted})"
+    )
 
     base = (gcfg.get("emby_base") or "").strip().rstrip("/")
     api_key = (gcfg.get("emby_api_key") or "").strip()
@@ -834,34 +1041,79 @@ def notify_emby(all_results: Sequence[dict], gcfg: dict, dry_run: bool) -> None:
         except OSError:
             pass
 
-    if not base or not api_key:
-        print("[EMBY] WARNING: 未配置 EMBY_BASE / EMBY_API_KEY，跳过 Emby 通知。")
-        return
-
-    # 若运行在 Docker bridge 容器内且 env 里写的是 127.0.0.1/localhost，自动切换为 host.docker.internal 访问宿主机 Emby
-    if os.path.exists("/.dockerenv"):
+    if base and os.path.exists("/.dockerenv"):
         if "://127.0.0.1" in base:
             base = base.replace("://127.0.0.1", "://host.docker.internal", 1)
         elif "://localhost" in base:
             base = base.replace("://localhost", "://host.docker.internal", 1)
 
+    # 若存在新增 Created 且可连通 Emby，按 Emby VirtualFolders 去重同根重复刷新
+    if cnt_created > 1 and base and api_key:
+        emby_locs = _fetch_emby_library_locations(base, api_key)
+        if emby_locs:
+            deduped = _dedupe_created_by_emby_locations(updates_list, emby_locs)
+            if len(deduped) < len(updates_list):
+                print(
+                    f"[EMBY] Emby 库根去重优化: {len(updates_list)} 条 -> {len(deduped)} 条"
+                    f"（避免同媒体库下多部全新剧重复排队触发父目录刷新）"
+                )
+                updates_list = deduped
+
+    max_items = int(gcfg.get("emby_notify_max_items", 500))
+    if max_items > 0 and len(updates_list) > max_items:
+        print(
+            f"[EMBY] WARNING: 折叠后媒体变更数 ({len(updates_list)}) 超过上限 ({max_items})，"
+            f"为保护 Emby SQLite WAL 已跳过逐条推送，请在 Emby 后台按需扫描对应媒体库（或调大系统设置中的上限）。"
+        )
+        return
+
+    # 自适应流控：小批量（<=30，如日常追更）快速温和直推；大批量自动切换慢速分波次推送给神医留消化时间
+    if len(updates_list) <= 30:
+        batch_size = min(15, max(1, int(gcfg.get("emby_notify_batch_size", 12))))
+        wave_sleep = 1.5
+        pace_mode = "日常快速模式"
+    else:
+        batch_size = max(1, int(gcfg.get("emby_notify_batch_size", 12)))
+        wave_sleep = max(1.0, float(gcfg.get("emby_notify_wave_interval", 10.0)))
+        pace_mode = "大批量分波次流控"
+
+    total_waves = (len(updates_list) + batch_size - 1) // batch_size
+    if dry_run:
+        est_sec = max(0, total_waves - 1) * wave_sleep
+        print(
+            f"[EMBY] [DRY-RUN] 将以【{pace_mode}】分 {total_waves} 波次推送 {len(updates_list)} 条媒体通知"
+            f"（每批 {batch_size} 条，间隔 {wave_sleep:.1f}s，预计流控耗时 {est_sec:.0f}s）。"
+        )
+        for sample in updates_list[:15]:
+            print(f"[EMBY] [DRY-RUN]   [{sample['UpdateType']}] {sample['Path']}")
+        if len(updates_list) > 15:
+            print(f"[EMBY] [DRY-RUN]   ... 其余 {len(updates_list) - 15} 条省略")
+        return
+
+    if not base or not api_key:
+        print("[EMBY] WARNING: 未配置 EMBY_BASE / EMBY_API_KEY，跳过 Emby 通知。")
+        return
+
     url = f"{base}/emby/Library/Media/Updated?api_key={api_key}"
     sent = 0
-    batch_size = 25
-    for i in range(0, len(sorted_dirs), batch_size):
-        chunk = sorted_dirs[i : i + batch_size]
-        updates = [{"Path": p, "UpdateType": ("Modified" if os.path.exists(p) else "Deleted")} for p in chunk]
-        payload = json.dumps({"Updates": updates}).encode("utf-8")
+    print(f"[EMBY] 启动【{pace_mode}】：共 {len(updates_list)} 条通知，分 {total_waves} 波次（每批 {batch_size} 条，间隔 {wave_sleep:.1f}s）")
+    for wave_idx in range(total_waves):
+        start_i = wave_idx * batch_size
+        chunk = updates_list[start_i : start_i + batch_size]
+        payload = json.dumps({"Updates": chunk}, ensure_ascii=False).encode("utf-8")
         req = urllib.request.Request(url, data=payload, headers={"Content-Type": "application/json"}, method="POST")
         try:
-            with urllib.request.urlopen(req, timeout=20) as resp:
+            with urllib.request.urlopen(req, timeout=25) as resp:
                 if 200 <= resp.status < 300:
                     sent += len(chunk)
         except Exception as e:
-            print(f"[EMBY] WARNING: 批次 {i//batch_size+1} 通知失败: {e}")
-        if i + batch_size < len(sorted_dirs):
-            time.sleep(1.5)
-    print(f"[EMBY] 已温和通知 Emby 刷新 {sent}/{len(sorted_dirs)} 个变更目录。")
+            print(f"[EMBY] WARNING: 波次 {wave_idx+1}/{total_waves} 推送失败: {e}")
+
+        if wave_idx + 1 < total_waves:
+            print(f"[EMBY] 波次 {wave_idx+1}/{total_waves} 完成（累计 {sent}/{len(updates_list)}），等待 {wave_sleep:.1f}s 供 Emby/神医消化...")
+            time.sleep(wave_sleep)
+
+    print(f"[EMBY] 全部波次推送完毕：成功通知 {sent}/{len(updates_list)} 条精准媒体目录。")
 
 
 def load_run_config(json_config_path: Optional[str], ini_config_path: Optional[str]) -> Tuple[dict, List[dict]]:
@@ -875,6 +1127,9 @@ def load_run_config(json_config_path: Optional[str], ini_config_path: Optional[s
         "max_delete_ratio": 0.20,
         "max_delete_abs": 200,
         "notify_emby": False,
+        "emby_notify_batch_size": 12,
+        "emby_notify_wave_interval": 10.0,
+        "emby_notify_max_items": 500,
         "emby_base": "",
         "emby_api_key": "",
         "emby_env_file": os.environ.get("EMBY_ENV_FILE", ""),
@@ -894,6 +1149,9 @@ def load_run_config(json_config_path: Optional[str], ini_config_path: Optional[s
         gcfg["max_delete_ratio"] = float(g.get("max_delete_ratio", 0.20))
         gcfg["max_delete_abs"] = int(g.get("max_delete_abs", 200))
         gcfg["notify_emby"] = bool(g.get("notify_emby", False))
+        gcfg["emby_notify_batch_size"] = int(g.get("emby_notify_batch_size", 12))
+        gcfg["emby_notify_wave_interval"] = float(g.get("emby_notify_wave_interval", 10.0))
+        gcfg["emby_notify_max_items"] = int(g.get("emby_notify_max_items", 500))
         gcfg["emby_base"] = g.get("emby_base", "")
         gcfg["emby_api_key"] = g.get("emby_api_key", "")
         gcfg["emby_env_file"] = g.get("emby_env_file", os.environ.get("EMBY_ENV_FILE", ""))
@@ -935,20 +1193,149 @@ def load_run_config(json_config_path: Optional[str], ini_config_path: Optional[s
     return gcfg, sources
 
 
+def scan_recent_for_emby(src: dict, hours: float, dry_run: bool) -> dict:
+    """
+    零云盘 API 消耗：直接扫描本地 strm_root 下最近 hours 小时内新增/修改的 .strm 与非视频文件，
+    通过是否存在更早的 .strm 或已有 -mediainfo.json 自动区分全新剧集(Created)与已有剧追更(Modified)，
+    再折叠为最小 Emby 通知单元。
+    """
+    t0 = time.monotonic()
+    name = src["name"]
+    strm_root = os.path.normpath(src["strm"])
+    cutoff = time.time() - max(0.05, float(hours)) * 3600.0
+
+    res = {
+        "name": name,
+        "status": "ok",
+        "error": "",
+        "items_parsed": 0,
+        "remote_others": 0,
+        "strm_written": 0,
+        "strm_updated": 0,
+        "strm_unchanged": 0,
+        "metadata_synced": 0,
+        "files_removed": 0,
+        "mediainfo_removed": 0,
+        "dirs_removed": 0,
+        "circuit_breaker": False,
+        "elapsed": 0.0,
+        "changed_dirs": [],
+        "emby_updates": [],
+    }
+
+    if not os.path.isdir(strm_root):
+        return res
+
+    recent_leaf_dirs: Set[str] = set()
+    pre_existing_leaf_dirs: Set[str] = set()
+    pre_existing_media_roots: Set[str] = set()
+    all_live_strms: Dict[str, str] = {}
+    recent_strm_cnt = 0
+
+    stack: List[str] = [strm_root]
+    while stack:
+        cur = stack.pop()
+        try:
+            with os.scandir(cur) as it:
+                for entry in it:
+                    try:
+                        if entry.is_dir(follow_symlinks=False):
+                            stack.append(entry.path)
+                        elif entry.is_file(follow_symlinks=False):
+                            low = entry.name.lower()
+                            st = entry.stat(follow_symlinks=False)
+                            is_recent = st.st_mtime >= cutoff
+                            if low.endswith(".strm"):
+                                rel = os.path.relpath(entry.path, strm_root).replace("\\", "/")
+                                all_live_strms[rel] = ""
+                                res["items_parsed"] += 1
+                                if is_recent:
+                                    recent_strm_cnt += 1
+                                    recent_leaf_dirs.add(cur)
+                                else:
+                                    pre_existing_leaf_dirs.add(cur)
+                                    pre_existing_media_roots.add(resolve_media_root(cur, strm_root))
+                            elif low.endswith("-mediainfo.json"):
+                                # 已有神医缓存说明该目录此前已入过 Emby 库
+                                if not is_recent:
+                                    pre_existing_leaf_dirs.add(cur)
+                                    pre_existing_media_roots.add(resolve_media_root(cur, strm_root))
+                            elif is_recent:
+                                recent_leaf_dirs.add(cur)
+                    except OSError:
+                        continue
+        except OSError:
+            continue
+
+    updates = collapse_emby_updates(
+        changed_dirs=recent_leaf_dirs,
+        strm_root=strm_root,
+        pre_existing_leaf_dirs=pre_existing_leaf_dirs,
+        pre_existing_media_roots=pre_existing_media_roots,
+        dry_run=dry_run,
+        virtual_deleted_files=None,
+        expected_strms=all_live_strms,
+    )
+    res["strm_written"] = recent_strm_cnt
+    res["changed_dirs"] = sorted(recent_leaf_dirs)
+    res["emby_updates"] = updates
+    res["elapsed"] = round(time.monotonic() - t0, 3)
+    print(
+        f"[{name}] 近期扫描 (近 {hours:g}h): 命中 {recent_strm_cnt} 个新 STRM / "
+        f"{len(recent_leaf_dirs)} 个叶目录 -> 折叠为 {len(updates)} 条媒体通知 ({res['elapsed']:.2f}s)"
+    )
+    return res
+
+
 def main() -> int:
-    parser = argparse.ArgumentParser(description="GD Emby 高效率通用 STRM 同步引擎 v2.0")
+    parser = argparse.ArgumentParser(description="GD Emby 高效率通用 STRM 同步引擎 v2.1")
     parser.add_argument("--json-config", default="", help="JSON 运行配置文件路径（由 Web 面板生成）")
     parser.add_argument("--config", default=DEFAULT_CONFIG_FILE, help="兼容旧版 INI 配置文件路径")
     parser.add_argument("--force", action="store_true", help="强制刷新云盘列表（重新执行 rclone lsjson）")
     parser.add_argument("--dry-run", action="store_true", help="只读预览模式，不改动任何本地文件")
     parser.add_argument("--force-delete", action="store_true", help="突破单库防误删熔断阈值，强制执行删除")
-    parser.add_argument("--notify-emby", action="store_true", help="同步完成后温和通知 Emby 刷新变更目录")
+    parser.add_argument("--notify-emby", action="store_true", help="同步完成后智能折叠并分波次通知 Emby 刷新")
+    parser.add_argument("--notify-recent-hours", type=float, default=0.0, help="跳过云盘同步，仅扫描本地最近 N 小时变动的 STRM 并补推 Emby")
     args = parser.parse_args()
 
     gcfg, sources = load_run_config(args.json_config or None, args.config)
     if not sources:
         print("[ERROR] 没有可执行的同步源！")
         return 1
+
+    if args.notify_recent_hours and args.notify_recent_hours > 0:
+        mode_str = "DRY-RUN 补推预览" if args.dry_run else "EXECUTE 近期变更补推 Emby"
+        print(f"Starting Emby Recent Backfill [{mode_str}] | Sources: {len(sources)}, Window: last {args.notify_recent_hours:g}h")
+        t_start = time.monotonic()
+        all_results = [scan_recent_for_emby(src, args.notify_recent_hours, dry_run=args.dry_run) for src in sources]
+        notify_emby(all_results, gcfg, dry_run=args.dry_run)
+        wall_time = round(time.monotonic() - t_start, 3)
+        tot_parsed = sum(r["items_parsed"] for r in all_results)
+        tot_recent = sum(r["strm_written"] for r in all_results)
+        tot_notified = sum(len(r["emby_updates"]) for r in all_results)
+        print("\n" + "=" * 54)
+        print(f"[Summary] EMBY RECENT BACKFILL COMPLETED ({mode_str})")
+        print(f"  - Wall Time:         {wall_time:.3f}s")
+        print(f"  - Items Scanned:     {tot_parsed}")
+        print(f"  - Recent STRMs:      {tot_recent} -> {tot_notified} media notifications")
+        print("=" * 54)
+        summary_payload = {
+            "dry_run": args.dry_run,
+            "wall_time": wall_time,
+            "items_parsed": tot_parsed,
+            "strm_written": tot_recent,
+            "strm_updated": 0,
+            "metadata_synced": tot_notified,
+            "files_removed": 0,
+            "mediainfo_removed": 0,
+            "dirs_removed": 0,
+            "circuit_breaker_count": 0,
+            "failed_count": 0,
+            "warning_count": 0,
+            "sources": [{k: v for k, v in r.items() if k not in ("changed_dirs", "emby_updates")} for r in all_results],
+        }
+        print("[SUMMARY_JSON] " + json.dumps(summary_payload, ensure_ascii=False))
+        return 0
 
     mode_str = "DRY-RUN 只读预览" if args.dry_run else "EXECUTE 正式同步"
     print(
@@ -1036,7 +1423,7 @@ def main() -> int:
         "failed_count": fail_cnt,
         "warning_count": warn_cnt,
         "sources": [
-            {k: v for k, v in r.items() if k != "changed_dirs"}
+            {k: v for k, v in r.items() if k not in ("changed_dirs", "emby_updates")}
             for r in all_results
         ],
     }

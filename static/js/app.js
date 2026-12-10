@@ -174,9 +174,11 @@ function updateDryRunButtonLabels() {
     const btnAll = document.getElementById("runAllSyncBtn");
     const btnDaily = document.getElementById("runDailySyncBtn");
     const btnMonthly = document.getElementById("runMonthlySyncBtn");
+    const btnBackfill = document.getElementById("runEmbyBackfillBtn");
     if (btnAll) btnAll.innerText = isDry ? "🔍 预览全库差异" : "🌐 全库一次跑";
     if (btnDaily) btnDaily.innerText = isDry ? "🔍 预览日常库" : "📅 日常高频库";
     if (btnMonthly) btnMonthly.innerText = isDry ? "🔍 预览常规大库" : "📦 常规大库";
+    if (btnBackfill) btnBackfill.innerText = isDry ? "🔍 预览近期补推" : "🔔 补推近期变更";
 }
 
 document.getElementById("optDryRun")?.addEventListener("change", updateDryRunButtonLabels);
@@ -218,6 +220,24 @@ document.getElementById("runMonthlySyncBtn")?.addEventListener("click", () => {
     const opts = getDashboardOptions();
     const label = opts.dry_run ? "常规大库只读预览" : "常规大库（非日常启用源）同步";
     triggerSyncPayload({ scope: "group", group: "monthly", ...opts }, `确认启动【${label}】吗？`);
+});
+
+document.getElementById("runEmbyBackfillBtn")?.addEventListener("click", () => {
+    const opts = getDashboardOptions();
+    const bfScope = document.getElementById("backfillScope")?.value || "all";
+    const bfHours = parseFloat(document.getElementById("backfillHours")?.value || "2");
+    const payload = {
+        scope: bfScope === "all" ? "all" : "group",
+        group: bfScope === "all" ? "" : bfScope,
+        force: false,
+        dry_run: opts.dry_run,
+        notify_emby: true,
+        notify_recent_hours: bfHours,
+    };
+    const msg = opts.dry_run
+        ? ""
+        : `确认扫描本地最近 ${bfHours} 小时新增的 STRM，折叠后分波次补推给 Emby 刷新吗？（零云盘 API 消耗）`;
+    triggerSyncPayload(payload, msg);
 });
 
 async function handleStopSync() {
@@ -287,6 +307,7 @@ async function loadDashboardData() {
             document.getElementById("runAllSyncBtn"),
             document.getElementById("runDailySyncBtn"),
             document.getElementById("runMonthlySyncBtn"),
+            document.getElementById("runEmbyBackfillBtn"),
         ];
         const stopBtn = document.getElementById("stopSyncBtn");
         const consoleStopBtn = document.getElementById("consoleStopBtn");
@@ -1100,6 +1121,9 @@ async function loadSettings() {
     document.getElementById("cronTargetScope").value = d.cron_target_scope || "all";
     document.getElementById("cronForceUpdate").checked = !!d.cron_force_update;
     document.getElementById("notifyEmbyDefault").checked = !!d.notify_emby_default;
+    document.getElementById("embyNotifyBatchSize").value = d.emby_notify_batch_size ?? 12;
+    document.getElementById("embyNotifyWaveInterval").value = d.emby_notify_wave_interval ?? 10;
+    document.getElementById("embyNotifyMaxItems").value = d.emby_notify_max_items ?? 500;
     document.getElementById("embyBase").value = d.emby_base || "";
     document.getElementById("embyApiKey").value = d.emby_api_key || "";
 
@@ -1127,6 +1151,9 @@ document.getElementById("settingsForm")?.addEventListener("submit", async (e) =>
         cron_target_scope: document.getElementById("cronTargetScope").value || "all",
         cron_force_update: document.getElementById("cronForceUpdate").checked,
         notify_emby_default: document.getElementById("notifyEmbyDefault").checked,
+        emby_notify_batch_size: parseInt(document.getElementById("embyNotifyBatchSize").value, 10) || 12,
+        emby_notify_wave_interval: parseFloat(document.getElementById("embyNotifyWaveInterval").value) || 10,
+        emby_notify_max_items: parseInt(document.getElementById("embyNotifyMaxItems").value, 10) || 500,
         emby_base: document.getElementById("embyBase").value.trim(),
         emby_api_key: document.getElementById("embyApiKey").value.trim(),
     };

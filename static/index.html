@@ -3,8 +3,8 @@
 <head>
     <meta charset="UTF-8">
     <meta name="viewport" content="width=device-width, initial-scale=1.0">
-    <title>控制面板 - GD STRM 全库同步 v2</title>
-    <link rel="stylesheet" href="/static/css/style.css?v=20261210_v2">
+    <title>控制面板 - GD STRM 全库同步 v2.1</title>
+    <link rel="stylesheet" href="/static/css/style.css?v=20261210_v21">
 </head>
 <body data-sidebar="expanded">
     <script>
@@ -23,7 +23,7 @@
     <aside class="sidebar">
         <div class="sidebar-brand">
             <span>⚡ STRM Sync</span>
-            <small class="brand-ver">v2.0</small>
+            <small class="brand-ver">v2.1</small>
         </div>
         <ul class="sidebar-menu">
             <li class="menu-item active" data-target="dashboard">
@@ -132,6 +132,26 @@
                             <button id="runDailySyncBtn" class="btn btn-accent">📅 日常高频库</button>
                             <button id="runMonthlySyncBtn" class="btn btn-secondary">📦 常规大库</button>
                             <button id="stopSyncBtn" class="btn btn-danger" style="display: none;">🛑 终止</button>
+                        </div>
+
+                        <!-- 补推近期变更给 Emby 快捷栏 -->
+                        <div style="margin-top:14px; padding-top:12px; border-top:1px dashed var(--border); display:flex; align-items:center; gap:8px; flex-wrap:wrap;">
+                            <span style="font-size:12px; color:var(--text-muted); font-weight:600;">🔔 事后补推 Emby：</span>
+                            <select id="backfillScope" class="form-control" style="width:auto; padding:5px 10px; font-size:12px;">
+                                <option value="all">全部启用库</option>
+                                <option value="series">📺 剧集库</option>
+                                <option value="movies">🎬 电影库</option>
+                                <option value="daily">📅 日常高频</option>
+                                <option value="others">🎵 其他</option>
+                            </select>
+                            <select id="backfillHours" class="form-control" style="width:auto; padding:5px 10px; font-size:12px;">
+                                <option value="1">最近 1 小时</option>
+                                <option value="2" selected>最近 2 小时</option>
+                                <option value="6">最近 6 小时</option>
+                                <option value="24">最近 24 小时</option>
+                                <option value="72">最近 72 小时</option>
+                            </select>
+                            <button id="runEmbyBackfillBtn" class="btn btn-secondary" style="padding:6px 12px; font-size:12px;" title="零云盘API，扫描本地近期新增STRM并折叠分波次补推给Emby（跟随上方只读预览开关）">🔔 补推近期变更</button>
                         </div>
                         <div id="syncStatusTip" style="margin-top: 14px; font-size: 13px; font-weight: 600; display: none;"></div>
                     </div>
@@ -394,9 +414,26 @@
                                 <div class="form-group">
                                     <label class="inline-check">
                                         <input type="checkbox" id="notifyEmbyDefault">
-                                        <span>🔔 每次同步后默认温和通知 Emby 刷新变更目录（≤200 目录分批推送）</span>
+                                        <span>🔔 每次同步后默认智能折叠并分波次通知 Emby 刷新</span>
                                     </label>
                                     <small id="embyEnvHint" class="form-hint"></small>
+                                </div>
+                                <div class="form-row-3">
+                                    <div class="form-group">
+                                        <label for="embyNotifyBatchSize">每波次部数</label>
+                                        <input type="number" id="embyNotifyBatchSize" class="form-control" min="1" max="100" required>
+                                        <small class="form-hint">默认 12 部/波</small>
+                                    </div>
+                                    <div class="form-group">
+                                        <label for="embyNotifyWaveInterval">波次间隔(秒)</label>
+                                        <input type="number" id="embyNotifyWaveInterval" class="form-control" step="1" min="1" max="120" required>
+                                        <small class="form-hint">>30部时生效(默认10s)</small>
+                                    </div>
+                                    <div class="form-group">
+                                        <label for="embyNotifyMaxItems">最大推送部数</label>
+                                        <input type="number" id="embyNotifyMaxItems" class="form-control" min="10" max="5000" required>
+                                        <small class="form-hint">折叠后上限(默认500)</small>
+                                    </div>
                                 </div>
                                 <div class="form-group">
                                     <label for="embyBase">Emby 服务地址 (EMBY_BASE)</label>
@@ -534,6 +571,6 @@
         </div>
     </div>
 
-    <script src="/static/js/app.js?v=20261210_v2"></script>
+    <script src="/static/js/app.js?v=20261210_v21b"></script>
 </body>
 </html>

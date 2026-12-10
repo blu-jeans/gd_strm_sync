@@ -147,19 +147,23 @@ class SettingsRequest(BaseModel):
     max_delete_ratio: float = 0.20
     max_delete_abs: int = 200
     notify_emby_default: Optional[bool] = False
+    emby_notify_batch_size: int = 12
+    emby_notify_wave_interval: float = 10.0
+    emby_notify_max_items: int = 500
     emby_base: str = ""
     emby_api_key: str = ""
 
 
 class RunTaskRequest(BaseModel):
     scope: str = "all"  # all | group | single | selected
-    group: Optional[str] = ""  # daily | monthly
+    group: Optional[str] = ""  # daily | movies | series | others | monthly
     source_id: Optional[int] = None
     source_ids: Optional[List[int]] = None
     force: bool = True
     dry_run: bool = False
     force_delete: bool = False
     notify_emby: bool = False
+    notify_recent_hours: Optional[float] = None
 
 
 class ImportSourcesRequest(BaseModel):
@@ -183,6 +187,9 @@ def build_run_json_config(sources: List[dict], notify_emby: bool) -> str:
             "max_delete_ratio": float(gcfg.get("MAX_DELETE_RATIO", 0.20)),
             "max_delete_abs": int(gcfg.get("MAX_DELETE_ABS", 200)),
             "notify_emby": bool(notify_emby) or (gcfg.get("NOTIFY_EMBY_DEFAULT", "0") in ("1", "true", "True")),
+            "emby_notify_batch_size": int(gcfg.get("EMBY_NOTIFY_BATCH_SIZE", 12)),
+            "emby_notify_wave_interval": float(gcfg.get("EMBY_NOTIFY_WAVE_INTERVAL", 10.0)),
+            "emby_notify_max_items": int(gcfg.get("EMBY_NOTIFY_MAX_ITEMS", 500)),
             "emby_base": gcfg.get("EMBY_BASE", ""),
             "emby_api_key": gcfg.get("EMBY_API_KEY", ""),
             "emby_env_file": os.environ.get("EMBY_ENV_FILE") or gcfg.get("EMBY_ENV_FILE", ""),
@@ -287,6 +294,7 @@ def run_sync_process(
     force_delete: bool,
     notify_emby: bool,
     target_label: str,
+    notify_recent_hours: Optional[float] = None,
 ):
     global current_process, current_task_id, current_task_meta, task_stats
 
@@ -331,7 +339,9 @@ def run_sync_process(
     broadcast_log(f"[{datetime.datetime.now().strftime('%H:%M:%S')}] >>> 任务 #{task_id} 启动 | 目标: {target_label} | 模式: {mode_desc}")
 
     cmd = [sys.executable, "-u", "strm_fin.py", "--json-config", config_file]
-    if force_update:
+    if notify_recent_hours and notify_recent_hours > 0:
+        cmd.extend(["--notify-recent-hours", str(notify_recent_hours)])
+    elif force_update:
         cmd.append("--force")
     if dry_run:
         cmd.append("--dry-run")
@@ -445,6 +455,7 @@ def _start_sync_task(
     dry_run: bool = False,
     force_delete: bool = False,
     notify_emby: bool = False,
+    notify_recent_hours: Optional[float] = None,
 ) -> int:
     global current_process, current_task_id, current_task_meta, task_thread
 
@@ -472,7 +483,7 @@ def _start_sync_task(
         }
         task_thread = threading.Thread(
             target=run_sync_process,
-            args=(task_id, config_file, force, dry_run, force_delete, notify_emby, target_label),
+            args=(task_id, config_file, force, dry_run, force_delete, notify_emby, target_label, notify_recent_hours),
             daemon=True,
         )
         task_thread.start()
@@ -717,6 +728,9 @@ def get_settings(username: str = Depends(get_current_user)):
         "max_delete_ratio": float(cfg.get("MAX_DELETE_RATIO", 0.20)),
         "max_delete_abs": int(cfg.get("MAX_DELETE_ABS", 200)),
         "notify_emby_default": cfg.get("NOTIFY_EMBY_DEFAULT", "0") in ("1", "true", "True"),
+        "emby_notify_batch_size": int(cfg.get("EMBY_NOTIFY_BATCH_SIZE", 12)),
+        "emby_notify_wave_interval": float(cfg.get("EMBY_NOTIFY_WAVE_INTERVAL", 10.0)),
+        "emby_notify_max_items": int(cfg.get("EMBY_NOTIFY_MAX_ITEMS", 500)),
         "emby_base": cfg.get("EMBY_BASE", ""),
         "emby_api_key": cfg.get("EMBY_API_KEY", ""),
         "has_emby_env_file": bool((os.environ.get("EMBY_ENV_FILE") or cfg.get("EMBY_ENV_FILE", "")) and os.path.isfile(os.environ.get("EMBY_ENV_FILE") or cfg.get("EMBY_ENV_FILE", ""))),
@@ -750,6 +764,9 @@ def update_settings(req: SettingsRequest, username: str = Depends(get_current_us
         "MAX_DELETE_RATIO": str(min(1.0, max(0.01, float(req.max_delete_ratio)))),
         "MAX_DELETE_ABS": str(max(1, int(req.max_delete_abs))),
         "NOTIFY_EMBY_DEFAULT": "1" if req.notify_emby_default else "0",
+        "EMBY_NOTIFY_BATCH_SIZE": str(max(1, min(100, int(req.emby_notify_batch_size)))),
+        "EMBY_NOTIFY_WAVE_INTERVAL": str(max(1.0, min(120.0, float(req.emby_notify_wave_interval)))),
+        "EMBY_NOTIFY_MAX_ITEMS": str(max(10, min(5000, int(req.emby_notify_max_items)))),
         "EMBY_BASE": req.emby_base.strip(),
         "EMBY_API_KEY": req.emby_api_key.strip(),
     }
@@ -788,6 +805,7 @@ def run_task(
         eff_dry_run = body.dry_run
         eff_force_delete = body.force_delete
         eff_notify_emby = body.notify_emby
+        eff_recent_hours = body.notify_recent_hours
     else:
         eff_source_id = source_id
         eff_source_ids = []
@@ -804,6 +822,7 @@ def run_task(
         eff_dry_run = bool(dry_run) if dry_run is not None else False
         eff_force_delete = bool(force_delete) if force_delete is not None else False
         eff_notify_emby = bool(notify_emby) if notify_emby is not None else False
+        eff_recent_hours = None
 
     if eff_scope == "single" and eff_source_id is not None:
         src = db.get_source_by_id(eff_source_id)
@@ -832,6 +851,11 @@ def run_task(
         lbl = f"全库同步 ({len(sources)}源)"
         scope_key = "all"
 
+    if eff_recent_hours and eff_recent_hours > 0:
+        lbl = f"补推Emby (近{eff_recent_hours:g}h · {lbl})"
+        eff_force = False
+        eff_notify_emby = True
+
     task_id = _start_sync_task(
         sources=sources,
         trigger_type="manual",
@@ -841,6 +865,7 @@ def run_task(
         dry_run=eff_dry_run,
         force_delete=eff_force_delete,
         notify_emby=eff_notify_emby,
+        notify_recent_hours=eff_recent_hours,
     )
     return {"task_id": task_id, "status": "running", "target_label": lbl, "source_count": len(sources)}
 
