@@ -29,5 +29,9 @@ strm_sync.db
 # 忽略隔离输出的报告与模板文档
 .antigravity_outputs/
 
-# 忽略打包部署辅助脚本
+# 忽略打包部署辅助脚本与 CI / 文档
 build_and_push.*
+.github/
+tools/
+docs/
+*.md

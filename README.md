@@ -7,7 +7,7 @@
 本项目完全容器化，原生支持 **AMD64 / ARM64** 多架构运行。
 
 > **Author**: hyq  
-> **Version**: v2.1 (2026-12-10)
+> **Version**: v2.1.1 (2026-12-17) · [版本更新日志](CHANGELOG.md) · 多架构镜像：`ghcr.io/blu-jeans/gd_strm_sync:latest`（GitHub Actions 自动构建 `amd64 + arm64`）
 
 ---
 
@@ -71,7 +71,7 @@ version: '3.8'
 
 services:
   strm-sync-panel:
-    image: fckipk/strm-sync-panel:latest
+    image: ghcr.io/blu-jeans/gd_strm_sync:latest
     container_name: strm-sync-panel
     restart: always
     ports:

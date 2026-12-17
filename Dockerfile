@@ -30,8 +30,8 @@ RUN ARCH=$(echo ${TARGETPLATFORM} | cut -d'/' -f2) && \
     if [ "$ARCH" = "amd64" ]; then R_ARCH="amd64"; \
     elif [ "$ARCH" = "arm64" ] || [ "$ARCH" = "aarch64" ] || [ "$ARCH" = "arm" ]; then R_ARCH="arm64"; \
     else R_ARCH="amd64"; fi && \
-    curl -O "https://downloads.rclone.org/rclone-current-linux-${R_ARCH}.zip" && \
-    unzip "rclone-current-linux-${R_ARCH}.zip" && \
+    curl -fsSLO "https://downloads.rclone.org/rclone-current-linux-${R_ARCH}.zip" && \
+    unzip -q "rclone-current-linux-${R_ARCH}.zip" && \
     cp rclone-*-linux-${R_ARCH}/rclone /usr/bin/ && \
     chmod 755 /usr/bin/rclone && \
     rm -rf rclone-* "rclone-current-linux-${R_ARCH}.zip"
