@@ -948,12 +948,16 @@ def _fetch_emby_library_locations(base: str, api_key: str) -> List[str]:
 def _dedupe_created_by_emby_locations(
     updates_list: List[Dict[str, str]],
     emby_locations: List[str],
+    dry_run: bool = False,
 ) -> List[Dict[str, str]]:
     """
     结合 Emby 实际注册的媒体库根路径（VirtualFolders.Locations）做二次精准去重：
     - 全新未入库的 Created 路径，Emby 内部必定向上回溯到最近已注册的 Location；
       因此同属一个 Location 的多条 Created 合并为 1 条，彻底消除重复排队刷新几十次。
-    - 已有剧集的 Modified/Deleted 若未落在上述已触发整块刷新的 Location 内，保留精确单剧/单季路径（最小扫库）。
+    - 整剧/整片被删且目录已清空的 Deleted 路径，Emby 同样会回溯到最近现存父目录/Location；
+      因此同属一个 Location（且对应目录已不存在）的多条 Deleted 同样合并为 1 条（若该 Location 已有 Created 则直接并入），
+      彻底消除单次清理多部剧/片时 Emby 反复刷新同一库根的问题。
+    - 已有剧集的 Modified 若未落在上述已触发整块刷新的 Location 内，保留精确单剧/单季路径（最小扫库）。
     """
     if not emby_locations:
         return updates_list
@@ -965,28 +969,40 @@ def _dedupe_created_by_emby_locations(
                 return loc
         return None
 
-    created_locs: Dict[str, str] = {}  # loc -> first representative Created path
+    created_locs: Dict[str, str] = {}   # loc -> first representative Created path
+    deleted_locs: Dict[str, str] = {}   # loc -> first representative Deleted path (missing dir)
     kept: List[Dict[str, str]] = []
 
     for item in updates_list:
-        if item["UpdateType"] == "Created":
-            loc = find_loc(item["Path"])
-            if loc:
-                if loc not in created_locs:
-                    created_locs[loc] = item["Path"]
-                continue
+        ut = item.get("UpdateType")
+        p = item.get("Path") or ""
+        loc = find_loc(p)
+        if ut == "Created" and loc:
+            if loc not in created_locs:
+                created_locs[loc] = p
+            continue
+        if ut == "Deleted" and loc and (dry_run or not os.path.exists(p)):
+            if loc not in deleted_locs:
+                deleted_locs[loc] = p
+            continue
         kept.append(item)
 
-    if not created_locs:
+    if not created_locs and not deleted_locs:
         return updates_list
 
-    # 已被某 Location 的 Created 覆盖的同库 Modified/Deleted 无需重复触发
+    # 已被某 Location 的 Created 覆盖的同库 Deleted/Modified 无需重复触发；
+    # 仅有 Deleted 的 Location 只保留 1 条代表性 Deleted（防止刷屏 N 次库根）
     final_list: List[Dict[str, str]] = []
+    covered_locs: Set[str] = set(created_locs.keys())
     for loc in sorted(created_locs.keys()):
         final_list.append({"Path": created_locs[loc], "UpdateType": "Created"})
+    for loc in sorted(deleted_locs.keys()):
+        if loc in covered_locs:
+            continue
+        final_list.append({"Path": deleted_locs[loc], "UpdateType": "Deleted"})
     for item in kept:
         loc = find_loc(item["Path"])
-        if loc and loc in created_locs:
+        if loc and loc in covered_locs:
             continue
         final_list.append(item)
 
@@ -1047,15 +1063,15 @@ def notify_emby(all_results: Sequence[dict], gcfg: dict, dry_run: bool) -> None:
         elif "://localhost" in base:
             base = base.replace("://localhost", "://host.docker.internal", 1)
 
-    # 若存在新增 Created 且可连通 Emby，按 Emby VirtualFolders 去重同根重复刷新
-    if cnt_created > 1 and base and api_key:
+    # 若同库存在多条新增/整剧删除且可连通 Emby，按 Emby VirtualFolders 去重同根重复刷新
+    if (cnt_created + cnt_deleted) > 1 and base and api_key:
         emby_locs = _fetch_emby_library_locations(base, api_key)
         if emby_locs:
-            deduped = _dedupe_created_by_emby_locations(updates_list, emby_locs)
+            deduped = _dedupe_created_by_emby_locations(updates_list, emby_locs, dry_run=dry_run)
             if len(deduped) < len(updates_list):
                 print(
                     f"[EMBY] Emby 库根去重优化: {len(updates_list)} 条 -> {len(deduped)} 条"
-                    f"（避免同媒体库下多部全新剧重复排队触发父目录刷新）"
+                    f"（避免同媒体库下多部新增/已删剧集重复排队触发父目录刷新）"
                 )
                 updates_list = deduped
 
